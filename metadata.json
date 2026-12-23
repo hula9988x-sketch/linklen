@@ -1,0 +1,6 @@
+{
+  "name": "LinkLens",
+  "description": "Hệ thống AI tự động quét, phân loại và quản lý link banner quảng cáo, backlink trên các site SEO/Pub với SQLite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

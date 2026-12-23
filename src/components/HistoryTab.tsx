@@ -1,0 +1,257 @@
+import { ArrowRightLeft, ExternalLink, Loader2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { api } from '../api.ts';
+import {
+  AI_PROVIDER_LABELS,
+  CATEGORY_LABELS,
+  formatShortDateTime,
+  type LinkCategory,
+  SCAN_MODE_LABELS,
+  type ScanDiffResponse,
+  type ScanRecord,
+  SITE_STATUS_LABELS,
+  safeHttpUrl,
+} from '../types.ts';
+
+interface HistoryTabProps {
+  refreshSignal: number;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+export function HistoryTab({ refreshSignal, onNotify }: HistoryTabProps) {
+  const [scans, setScans] = useState<ScanRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedScan, setSelectedScan] = useState<ScanRecord | null>(null);
+  const [diff, setDiff] = useState<ScanDiffResponse | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      setLoading(true);
+      try {
+        const res = await api.getScans();
+        if (active) {
+          setScans(res.scans);
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Không thể tải lịch sử quét', 'error');
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [refreshSignal, onNotify]);
+
+  const handleSelectScan = async (scan: ScanRecord) => {
+    setSelectedScan(scan);
+    if (scan.status !== 'ok') {
+      setDiff(null);
+      return;
+    }
+    setLoadingDiff(true);
+    try {
+      const res = await api.getScanDiff(scan.id);
+      setDiff(res);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Không thể so sánh thay đổi', 'error');
+    } finally {
+      setLoadingDiff(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+      <div className="xl:col-span-2 bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200">
+          <h3 className="text-sm font-semibold text-slate-900">Lịch sử quét &amp; Tóm tắt AI</h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Chọn một lượt quét thành công để xem biến động thêm/gỡ link so với lần trước.
+          </p>
+        </div>
+
+        {loading ? (
+          <div className="p-8 text-center text-xs text-slate-500">Đang tải lịch sử...</div>
+        ) : scans.length === 0 ? (
+          <div className="p-10 text-center text-xs text-slate-500">
+            Chưa có lượt quét nào trong cơ sở dữ liệu SQLite.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {scans.map((sc) => {
+              const active = selectedScan?.id === sc.id;
+              return (
+                <button
+                  key={sc.id}
+                  type="button"
+                  onClick={() => handleSelectScan(sc)}
+                  className={`w-full text-left px-5 py-4 transition-colors block ${
+                    active ? 'bg-teal-50/70' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-semibold text-slate-900">{sc.site_name}</span>
+                      <span className="font-mono text-slate-500">{sc.domain}</span>
+                      <span aria-hidden="true" className="text-slate-300">
+                        ·
+                      </span>
+                      <span
+                        className={
+                          sc.status === 'ok'
+                            ? 'text-emerald-700 font-medium'
+                            : 'text-red-700 font-medium'
+                        }
+                      >
+                        {SITE_STATUS_LABELS[sc.status]}
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                      {formatShortDateTime(sc.created_at)}
+                    </span>
+                  </div>
+
+                  <div className="mt-1.5 text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                    <span>{SCAN_MODE_LABELS[sc.scan_mode]}</span>
+                    {sc.ai_provider && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {AI_PROVIDER_LABELS[sc.ai_provider] || sc.ai_provider}
+                          {sc.ai_model ? ` (${sc.ai_model})` : ''}
+                        </span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>{sc.banners_count} banner</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{sc.backlinks_count} backlink</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{(sc.duration_ms / 1000).toFixed(1)}s</span>
+                  </div>
+
+                  {sc.ai_summary && (
+                    <p className="mt-2 text-xs text-slate-700 leading-relaxed">{sc.ai_summary}</p>
+                  )}
+                  {sc.error_message && (
+                    <p className="mt-2 text-xs text-red-700 leading-relaxed">{sc.error_message}</p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Diff Inspector Panel */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 h-fit sticky top-20">
+        <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
+          <ArrowRightLeft className="w-4 h-4 text-teal-700" />
+          <h3 className="text-sm font-semibold text-slate-900">Biến động liên kết</h3>
+        </div>
+
+        {!selectedScan ? (
+          <p className="text-xs text-slate-500 py-8 text-center">
+            Nhấn vào một lượt quét bên trái để kiểm tra banner/backlink nào vừa được gắn thêm hoặc gỡ bỏ.
+          </p>
+        ) : selectedScan.status !== 'ok' ? (
+          <div className="py-6 text-xs text-red-700 space-y-1">
+            <p className="font-medium">Lượt quét này không thành công.</p>
+            <p className="text-slate-600">{selectedScan.error_message}</p>
+          </div>
+        ) : loadingDiff ? (
+          <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Đang đối chiếu lịch sử...
+          </div>
+        ) : diff ? (
+          <div className="mt-4 space-y-4">
+            <div className="text-xs text-slate-600">
+              {diff.hasPrevious
+                ? `So sánh với lần quét ${formatShortDateTime(diff.previousScannedAt)}:`
+                : 'Đây là lượt quét đầu tiên thành công của site này.'}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 border border-slate-200 rounded-lg p-3">
+              <div>
+                <div className="text-base font-mono font-semibold text-emerald-700 tabular-nums">
+                  +{diff.added.length}
+                </div>
+                <div className="text-[11px] text-slate-500">Mới gắn</div>
+              </div>
+              <div>
+                <div className="text-base font-mono font-semibold text-red-700 tabular-nums">
+                  -{diff.removed.length}
+                </div>
+                <div className="text-[11px] text-slate-500">Đã gỡ</div>
+              </div>
+              <div>
+                <div className="text-base font-mono font-semibold text-slate-800 tabular-nums">
+                  {diff.unchangedCount}
+                </div>
+                <div className="text-[11px] text-slate-500">Giữ nguyên</div>
+              </div>
+            </div>
+
+            {diff.added.length > 0 && (
+              <div>
+                <h4 className="text-xs font-semibold text-emerald-800 mb-2">
+                  Liên kết mới phát hiện ({diff.added.length})
+                </h4>
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {diff.added.map((a, idx) => {
+                    const safeUrl = safeHttpUrl(a.target_url);
+                    return (
+                      <div key={idx} className="text-[11px] pb-2 border-b border-slate-100 last:border-0">
+                        <div className="font-medium text-slate-900 flex items-center justify-between gap-2">
+                          <span className="truncate">{a.brand_name || a.target_domain}</span>
+                          <span className="text-slate-400 shrink-0">
+                            {CATEGORY_LABELS[a.category as LinkCategory] || a.category}
+                          </span>
+                        </div>
+                        {safeUrl ? (
+                          <a
+                            href={safeUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-mono text-teal-800 hover:underline flex items-center gap-1 truncate mt-0.5"
+                          >
+                            <span className="truncate">{a.target_url}</span>
+                            <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                          </a>
+                        ) : (
+                          <div className="font-mono text-slate-500 truncate mt-0.5">{a.target_url}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {diff.removed.length > 0 && (
+              <div>
+                <h4 className="text-xs font-semibold text-red-800 mb-2">
+                  Liên kết đã gỡ bỏ ({diff.removed.length})
+                </h4>
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {diff.removed.map((r, idx) => (
+                    <div key={idx} className="text-[11px] pb-2 border-b border-slate-100 last:border-0">
+                      <div className="font-medium text-slate-700 line-through truncate">
+                        {r.brand_name || r.target_domain}
+                      </div>
+                      <div className="font-mono text-slate-400 truncate mt-0.5">{r.target_url}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

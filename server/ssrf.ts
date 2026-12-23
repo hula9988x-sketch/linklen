@@ -1,0 +1,225 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
+
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost',
+  'localhost.localdomain',
+  'ip6-localhost',
+  'ip6-loopback',
+  'metadata.google.internal',
+  'metadata',
+]);
+
+function isPrivateIPv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function isPrivateIPv6(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === '::' || lower === '::1') return true;
+  // IPv4-mapped IPv6 e.g. ::ffff:127.0.0.1
+  if (lower.startsWith('::ffff:')) {
+    const v4 = lower.slice(7);
+    if (net.isIPv4(v4)) {
+      return isPrivateIPv4(v4);
+    }
+    return true;
+  }
+  // fc00::/7 unique local, fe80::/10 link-local, ff00::/8 multicast
+  const firstHex = lower.split(':')[0] || '';
+  const num = Number.parseInt(firstHex, 16);
+  if (!Number.isNaN(num)) {
+    if ((num & 0xfe00) === 0xfc00) return true;
+    if ((num & 0xffc0) === 0xfe80) return true;
+    if ((num & 0xff00) === 0xff00) return true;
+  }
+  return false;
+}
+
+export function isBlockedIp(address: string): boolean {
+  const family = net.isIP(address);
+  if (family === 4) return isPrivateIPv4(address);
+  if (family === 6) return isPrivateIPv6(address);
+  return true;
+}
+
+export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('URL không hợp lệ');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Chỉ cho phép URL http:// hoặc https://');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL không được chứa thông tin xác thực');
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    !hostname ||
+    BLOCKED_HOSTNAMES.has(hostname) ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new Error('Không thể truy cập địa chỉ mạng nội bộ');
+  }
+
+  // If IP literal, validate directly
+  if (net.isIP(hostname) !== 0) {
+    if (isBlockedIp(hostname)) {
+      throw new Error('Không thể truy cập địa chỉ IP nội bộ hoặc loopback');
+    }
+    return parsed;
+  }
+
+  // Resolve DNS and check every returned address
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dns.lookup(hostname, { all: true, verbatim: true });
+  } catch {
+    throw new Error(`Không thể phân giải tên miền: ${hostname}`);
+  }
+
+  if (!records || records.length === 0) {
+    throw new Error(`Không tìm thấy địa chỉ IP cho tên miền: ${hostname}`);
+  }
+
+  for (const rec of records) {
+    if (isBlockedIp(rec.address)) {
+      throw new Error(`Tên miền ${hostname} trỏ về địa chỉ IP bị chặn`);
+    }
+  }
+
+  return parsed;
+}
+
+export interface FetchPageResult {
+  finalUrl: string;
+  httpStatus: number;
+  contentType: string;
+  html: string;
+  blockedByChallenge: boolean;
+}
+
+const MAX_BYTES = 3 * 1024 * 1024; // 3 MB limit
+const MAX_REDIRECTS = 5;
+const REQUEST_TIMEOUT_MS = 12000;
+
+function looksLikeBotChallenge(status: number, html: string, headers: Headers): boolean {
+  const server = (headers.get('server') || '').toLowerCase();
+  const cfMitigated = (headers.get('cf-mitigated') || '').toLowerCase();
+  if (cfMitigated.includes('challenge')) return true;
+  if (status === 403 || status === 503 || status === 429) {
+    return true;
+  }
+  const sample = html.slice(0, 6000).toLowerCase();
+  if (
+    sample.includes('just a moment...') ||
+    sample.includes('cf-browser-verification') ||
+    sample.includes('challenge-platform') ||
+    sample.includes('attention required! | cloudflare') ||
+    sample.includes('enable javascript and cookies to continue') ||
+    (server.includes('cloudflare') && sample.includes('_cf_chl_opt'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function fetchPublicHtml(rawUrl: string): Promise<FetchPageResult> {
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const safeUrl = await assertSafePublicUrl(currentUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    let response: Response;
+    try {
+      response = await fetch(safeUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+          'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+          'Cache-Control': 'no-cache',
+        },
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes('abort')) {
+        throw new Error('Hết thời gian chờ kết nối tới website (timeout 12s)');
+      }
+      throw new Error(`Không thể kết nối tới website: ${message}`);
+    }
+
+    // Handle redirects manually so each hop is validated against private IP ranges
+    if (response.status >= 300 && response.status < 400) {
+      clearTimeout(timer);
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new Error(`Trang trả về mã chuyển hướng ${response.status} nhưng không có URL đích`);
+      }
+      currentUrl = new URL(location, safeUrl.toString()).toString();
+      continue;
+    }
+
+    try {
+      const contentType = response.headers.get('content-type') || '';
+      const reader = response.body?.getReader();
+      let html = '';
+      if (reader) {
+        const decoder = new TextDecoder('utf-8', { fatal: false });
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_BYTES) {
+            await reader.cancel();
+            break;
+          }
+          html += decoder.decode(value, { stream: true });
+        }
+        html += decoder.decode();
+      } else {
+        html = (await response.text()).slice(0, MAX_BYTES);
+      }
+
+      const blocked = looksLikeBotChallenge(response.status, html, response.headers);
+      return {
+        finalUrl: safeUrl.toString(),
+        httpStatus: response.status,
+        contentType,
+        html,
+        blockedByChallenge: blocked,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw new Error('Website chuyển hướng quá nhiều lần (vượt quá 5 bước)');
+}

@@ -1,0 +1,175 @@
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export type SiteStatus = 'pending' | 'ok' | 'blocked' | 'error';
+export type ScanMode = 'direct_fetch' | 'url_context' | 'html_paste';
+export type LinkCategory =
+  | 'banner'
+  | 'textlink'
+  | 'backlink'
+  | 'affiliate'
+  | 'iframe_ad'
+  | 'internal_promo';
+export type LinkType = 'dofollow' | 'nofollow' | 'sponsored' | 'ugc';
+export type PlacementType =
+  | 'header'
+  | 'catfish'
+  | 'floating_side'
+  | 'popup'
+  | 'sidebar'
+  | 'in_content'
+  | 'footer'
+  | 'menu'
+  | 'unknown';
+export type UserLinkStatus = 'active' | 'verified' | 'check' | 'removed';
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const DB_PATH = path.resolve(DATA_DIR, 'linklens.sqlite');
+if (!DB_PATH.startsWith(DATA_DIR + path.sep)) {
+  throw new Error('Invalid SQLite database path');
+}
+
+export const db = new Database(DB_PATH);
+
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain TEXT NOT NULL UNIQUE,
+    url TEXT NOT NULL,
+    name TEXT NOT NULL,
+    group_name TEXT NOT NULL DEFAULT 'SEO/Pub',
+    notes TEXT NOT NULL DEFAULT '',
+    last_scanned_at TEXT,
+    last_status TEXT NOT NULL DEFAULT 'pending',
+    last_http_status INTEGER,
+    last_error TEXT,
+    last_scan_mode TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    scan_mode TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    http_status INTEGER,
+    page_title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    error_message TEXT,
+    total_candidates INTEGER NOT NULL DEFAULT 0,
+    banners_count INTEGER NOT NULL DEFAULT 0,
+    backlinks_count INTEGER NOT NULL DEFAULT 0,
+    dofollow_count INTEGER NOT NULL DEFAULT 0,
+    nofollow_count INTEGER NOT NULL DEFAULT 0,
+    ai_summary TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS extracted_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    is_latest INTEGER NOT NULL DEFAULT 1,
+    category TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    target_domain TEXT NOT NULL,
+    anchor_text TEXT NOT NULL DEFAULT '',
+    image_url TEXT,
+    image_alt TEXT NOT NULL DEFAULT '',
+    image_size TEXT,
+    rel_attr TEXT NOT NULL DEFAULT '',
+    link_type TEXT NOT NULL DEFAULT 'dofollow',
+    placement TEXT NOT NULL DEFAULT 'unknown',
+    brand_name TEXT NOT NULL DEFAULT '',
+    is_external INTEGER NOT NULL DEFAULT 1,
+    is_ad INTEGER NOT NULL DEFAULT 0,
+    confidence INTEGER NOT NULL DEFAULT 0,
+    ai_note TEXT NOT NULL DEFAULT '',
+    user_status TEXT NOT NULL DEFAULT 'active',
+    user_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_scans_site_id ON scans(site_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_links_site_latest ON extracted_links(site_id, is_latest);
+  CREATE INDEX IF NOT EXISTS idx_links_category ON extracted_links(category, is_latest);
+  CREATE INDEX IF NOT EXISTS idx_links_target_domain ON extracted_links(target_domain, is_latest);
+
+  CREATE TABLE IF NOT EXISTS ai_usage_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    slot_label TEXT NOT NULL,
+    status TEXT NOT NULL,
+    candidates_count INTEGER NOT NULL DEFAULT 0,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    error_summary TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_usage_provider ON ai_usage_logs(provider, created_at DESC);
+`);
+
+// Safe migration for existing SQLite databases created before multi-provider AI tracking
+const scanCols = db.prepare('PRAGMA table_info(scans)').all() as Array<{ name: string }>;
+if (!scanCols.some((c) => c.name === 'ai_provider')) {
+  db.exec("ALTER TABLE scans ADD COLUMN ai_provider TEXT NOT NULL DEFAULT 'gemini'");
+}
+if (!scanCols.some((c) => c.name === 'ai_model')) {
+  db.exec("ALTER TABLE scans ADD COLUMN ai_model TEXT NOT NULL DEFAULT 'gemini-helium'");
+}
+
+// Seed the two example SEO/Pub domains mentioned by the user only when the table is empty
+// (zero fabricated scan results — status starts as 'pending' until the user runs a real scan).
+const siteCount = (db.prepare('SELECT COUNT(*) AS count FROM sites').get() as { count: number }).count;
+if (siteCount === 0) {
+  const now = new Date().toISOString();
+  const insertSite = db.prepare(`
+    INSERT OR IGNORE INTO sites (domain, url, name, group_name, notes, last_status, created_at)
+    VALUES (?, ?, ?, ?, ?, 'pending', ?)
+  `);
+  insertSite.run(
+    'soikeox.com',
+    'https://soikeox.com/',
+    'SoiKeoX',
+    'Bóng đá / Soi kèo',
+    'Site SEO mẫu để kiểm tra banner & backlink',
+    now
+  );
+  insertSite.run(
+    'biaomtv.pro',
+    'https://biaomtv.pro/',
+    'BiaOmTV',
+    'Trực tiếp bóng đá',
+    'Site Pub mẫu để kiểm tra banner & backlink',
+    now
+  );
+}
+
+export function normalizeDomain(rawUrl: string): { url: string; domain: string } {
+  let candidate = rawUrl.trim();
+  if (!/^https?:\/\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Chỉ hỗ trợ giao thức http:// hoặc https://');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL không được chứa thông tin đăng nhập');
+  }
+  const domain = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  return {
+    url: parsed.toString(),
+    domain,
+  };
+}

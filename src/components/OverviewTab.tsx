@@ -1,0 +1,486 @@
+import {
+  ArrowRight,
+  ExternalLink,
+  Loader2,
+  Play,
+  RefreshCw,
+} from 'lucide-react';
+import { useState } from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { api } from '../api.ts';
+import {
+  AI_PROVIDER_LABELS,
+  formatRelativeTime,
+  type OverviewResponse,
+  SCAN_MODE_LABELS,
+  SITE_STATUS_LABELS,
+  safeHttpUrl,
+} from '../types.ts';
+
+interface OverviewTabProps {
+  data: OverviewResponse | null;
+  loading: boolean;
+  onRefresh: () => Promise<void>;
+  onNavigateTab: (tab: 'overview' | 'sites' | 'banners' | 'backlinks' | 'history', siteId?: number) => void;
+  onOpenHtmlScan: () => void;
+  onScanComplete: (msg: string, siteId?: number) => void;
+  onError: (msg: string) => void;
+}
+
+export function OverviewTab({
+  data,
+  loading,
+  onRefresh,
+  onNavigateTab,
+  onOpenHtmlScan,
+  onScanComplete,
+  onError,
+}: OverviewTabProps) {
+  const [quickUrl, setQuickUrl] = useState('');
+  const [scanningQuick, setScanningQuick] = useState(false);
+
+  const handleQuickScan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickUrl.trim()) return;
+    setScanningQuick(true);
+    try {
+      const res = await api.scanUrl({ url: quickUrl.trim(), mode: 'auto' });
+      setQuickUrl('');
+      onScanComplete(
+        `Đã quét ${res.bannersCount} banner và ${res.backlinksCount} backlink/textlink`,
+        res.siteId
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Không thể quét URL');
+    } finally {
+      setScanningQuick(false);
+    }
+  };
+
+  if (loading && !data) {
+    return (
+      <div className="space-y-6 animate-pulse">
+        <div className="h-16 bg-white border border-slate-200 rounded-xl" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          {[1, 2, 3, 4].map((i) => (
+            <div key={i} className="h-24 bg-white border border-slate-200 rounded-xl" />
+          ))}
+        </div>
+        <div className="h-72 bg-white border border-slate-200 rounded-xl" />
+      </div>
+    );
+  }
+
+  const kpi = data?.kpi ?? {
+    total_sites: 0,
+    scanned_sites: 0,
+    failed_sites: 0,
+    total_banners: 0,
+    total_backlinks: 0,
+    total_affiliate: 0,
+    total_links: 0,
+    dofollow_count: 0,
+    nofollow_count: 0,
+    unique_domains: 0,
+    total_scans: 0,
+  };
+
+  const chartData = (data?.bySite || []).slice(0, 8).map((s) => ({
+    domain: s.domain.length > 18 ? `${s.domain.slice(0, 16)}…` : s.domain,
+    Banner: s.banners,
+    Backlink: s.backlinks,
+    Affiliate: s.affiliates,
+  }));
+
+  const hasAnyLink = kpi.total_links > 0;
+
+  return (
+    <div className="space-y-6">
+      {/* Quick AI Scan Bar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="flex flex-col lg:flex-row lg:items-center gap-4">
+          <div className="lg:w-72 shrink-0">
+            <h2 className="text-sm font-semibold text-slate-900">Quét nhanh website SEO/Pub</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Nhập URL để AI tách banner, backlink và lưu vào SQLite.
+            </p>
+          </div>
+          <form onSubmit={handleQuickScan} className="flex-1 flex flex-col sm:flex-row gap-2.5">
+            <input
+              type="text"
+              value={quickUrl}
+              onChange={(e) => setQuickUrl(e.target.value)}
+              placeholder="Ví dụ: https://soikeox.com/ hoặc https://biaomtv.pro"
+              className="flex-1 px-3.5 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+              disabled={scanningQuick}
+            />
+            <button
+              type="submit"
+              disabled={scanningQuick || !quickUrl.trim()}
+              className="flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              {scanningQuick ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              {scanningQuick ? 'Đang quét AI...' : 'Quét ngay'}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenHtmlScan}
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              Dán mã HTML
+            </button>
+          </form>
+        </div>
+      </div>
+
+      {/* 4-column KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="text-xs font-medium text-slate-500">Sites theo dõi</div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="text-2xl font-semibold text-slate-900 font-mono tabular-nums">
+              {kpi.total_sites}
+            </span>
+            <span className="text-xs text-slate-500 tabular-nums">
+              {kpi.scanned_sites} đã quét
+              {kpi.failed_sites > 0 ? ` · ${kpi.failed_sites} bị chặn/lỗi` : ''}
+            </span>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="text-xs font-medium text-slate-500">Link Banner &amp; QC</div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="text-2xl font-semibold text-slate-900 font-mono tabular-nums">
+              {kpi.total_banners}
+            </span>
+            <span className="text-xs text-slate-500 tabular-nums">
+              {kpi.total_affiliate} affiliate/redirect
+            </span>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="text-xs font-medium text-slate-500">Backlink &amp; Textlink</div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="text-2xl font-semibold text-slate-900 font-mono tabular-nums">
+              {kpi.total_backlinks}
+            </span>
+            <span className="text-xs text-slate-500 tabular-nums">
+              {kpi.unique_domains} domain đích
+            </span>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="text-xs font-medium text-slate-500">Thuộc tính SEO</div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="text-2xl font-semibold text-slate-900 font-mono tabular-nums">
+              {kpi.dofollow_count}
+            </span>
+            <span className="text-xs text-slate-500 tabular-nums">
+              dofollow · {kpi.nofollow_count} nofollow/sponsored
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* 2-Column Analytics */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <div className="xl:col-span-2 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
+          <div className="flex items-center justify-between mb-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Phân bổ Banner &amp; Backlink theo site
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Số lượng liên kết mới nhất được ghi nhận cho từng domain
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Làm mới
+            </button>
+          </div>
+
+          {hasAnyLink ? (
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={chartData} margin={{ top: 8, right: 12, left: -16, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                  <XAxis
+                    dataKey="domain"
+                    tick={{ fontSize: 11, fill: '#475569' }}
+                    axisLine={{ stroke: '#e2e8f0' }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tick={{ fontSize: 11, fill: '#64748b' }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#ffffff',
+                      border: '1px solid #e2e8f0',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Bar dataKey="Banner" stackId="a" fill="#0f766e" radius={[0, 0, 0, 0]} />
+                  <Bar dataKey="Backlink" stackId="a" fill="#0369a1" radius={[0, 0, 0, 0]} />
+                  <Bar dataKey="Affiliate" stackId="a" fill="#d97706" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <div className="h-64 flex flex-col items-center justify-center text-center px-6 bg-slate-50 rounded-lg border border-dashed border-slate-200">
+              <p className="text-sm font-medium text-slate-800">
+                Chưa có dữ liệu banner và backlink nào được quét
+              </p>
+              <p className="text-xs text-slate-500 mt-1 max-w-md">
+                Hệ thống đã thêm sẵn hai site mẫu của bạn là <span className="font-mono text-slate-700">soikeox.com</span> và <span className="font-mono text-slate-700">biaomtv.pro</span>. Vào mục Danh sách site để bấm Quét ngay hoặc dùng ô Quét nhanh phía trên.
+              </p>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('sites')}
+                className="mt-4 flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                Mở Danh sách site
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Top Target Domains */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-sm font-semibold text-slate-900">Domain đích phổ biến</h3>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('backlinks')}
+              className="text-xs font-medium text-teal-700 hover:underline whitespace-nowrap shrink-0"
+            >
+              Xem tất cả
+            </button>
+          </div>
+
+          {data?.topTargets && data.topTargets.length > 0 ? (
+            <div className="divide-y divide-slate-100">
+              {data.topTargets.map((t) => (
+                <div key={t.target_domain} className="py-2.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-mono font-medium text-slate-900 truncate">
+                      {t.target_domain}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                      {t.site_count} site · {t.banner_count} banner · {t.dofollow_count} dofollow
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono font-semibold text-slate-700 tabular-nums shrink-0">
+                    {t.link_count}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="flex-1 flex items-center justify-center text-xs text-slate-500 py-8 text-center">
+              Sau khi quét các site SEO/Pub, top domain nhà quảng cáo và đích backlink sẽ hiển thị tại đây.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Recent Scans Table */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-slate-900">Lượt quét gần đây</h3>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('history')}
+            className="text-xs font-medium text-teal-700 hover:underline whitespace-nowrap shrink-0"
+          >
+            Xem lịch sử &amp; so sánh
+          </button>
+        </div>
+
+        {data?.recentScans && data.recentScans.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="py-2.5 px-5">Website</th>
+                  <th className="py-2.5 px-4">Nguồn quét</th>
+                  <th className="py-2.5 px-4">Trạng thái</th>
+                  <th className="py-2.5 px-4 text-right">Banner</th>
+                  <th className="py-2.5 px-4 text-right">Backlink</th>
+                  <th className="py-2.5 px-5 text-right">Thời gian</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {data.recentScans.map((sc) => {
+                  const safeUrl = safeHttpUrl(sc.source_url);
+                  return (
+                    <tr key={sc.id} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="py-3 px-5">
+                        <div className="flex items-center gap-1.5 font-medium text-slate-900">
+                          <span className="truncate max-w-[200px]">{sc.site_name}</span>
+                          {safeUrl && (
+                            <a
+                              href={safeUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-slate-400 hover:text-teal-700"
+                              aria-label={`Mở ${sc.domain}`}
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500">{sc.domain}</div>
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">
+                        <div>{SCAN_MODE_LABELS[sc.scan_mode]}</div>
+                        {sc.ai_provider && (
+                          <div className="text-[11px] text-slate-400">
+                            {AI_PROVIDER_LABELS[sc.ai_provider] || sc.ai_provider}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={
+                            sc.status === 'ok'
+                              ? 'text-emerald-700 font-medium'
+                              : 'text-red-700 font-medium'
+                          }
+                        >
+                          {SITE_STATUS_LABELS[sc.status]}
+                        </span>
+                        {sc.http_status && (
+                          <span className="text-slate-400 font-mono ml-1.5">
+                            HTTP {sc.http_status}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
+                        {sc.banners_count}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-800">
+                        {sc.backlinks_count}
+                      </td>
+                      <td className="py-3 px-5 text-right text-slate-500 tabular-nums whitespace-nowrap">
+                        {formatRelativeTime(sc.created_at)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="px-5 py-10 text-center text-xs text-slate-500">
+            Chưa có lượt quét nào được thực hiện.
+          </div>
+        )}
+      </div>
+
+      {/* Multi-Provider AI Rotation Pool Summary (Read-only, no key inputs) */}
+      {data?.aiPool && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Xoay vòng AI miễn phí &amp; Hạn mức
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Tự động chia tải và chuyển khóa khi gặp giới hạn token (429). Bổ sung khóa tại <span className="font-medium text-slate-700">Settings &gt; Secrets</span> (hỗ trợ nhiều khóa cách nhau bằng dấu phẩy).
+              </p>
+            </div>
+            <div className="text-xs text-slate-600 font-mono tabular-nums whitespace-nowrap shrink-0">
+              {data.aiPool.totalAvailableKeys}/{data.aiPool.totalConfiguredKeys} khóa sẵn sàng
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
+                  <th className="py-2.5 px-5">Nhà cung cấp</th>
+                  <th className="py-2.5 px-4">Mô hình mặc định</th>
+                  <th className="py-2.5 px-4">Biến môi trường</th>
+                  <th className="py-2.5 px-4 text-right">Khóa sẵn sàng</th>
+                  <th className="py-2.5 px-4 text-right">Lượt gọi OK</th>
+                  <th className="py-2.5 px-5 text-right">Token ước tính</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {data.aiPool.providers.map((p) => {
+                  const stat = data.aiPool?.usage.find((u) => u.provider === p.provider);
+                  return (
+                    <tr key={p.provider} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="py-3 px-5 font-medium text-slate-900 whitespace-nowrap">
+                        {p.label}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">
+                        {p.model}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                        {p.envHint}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                        <span
+                          className={
+                            p.availableKeys > 0
+                              ? 'text-emerald-700 font-medium'
+                              : 'text-slate-400'
+                          }
+                        >
+                          {p.availableKeys}/{p.configuredKeys}
+                        </span>
+                        {p.cooldownKeys > 0 && (
+                          <span className="text-amber-700 ml-1.5">
+                            ({p.cooldownKeys} tạm nghỉ)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                        {stat?.ok_calls ?? 0}
+                        {(stat?.rate_limited_calls ?? 0) > 0 && (
+                          <span className="text-amber-700 ml-1">
+                            ({stat?.rate_limited_calls} 429)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                        {(stat?.total_tokens ?? 0).toLocaleString('vi-VN')}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
