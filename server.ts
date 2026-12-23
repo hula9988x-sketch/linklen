@@ -18,7 +18,8 @@ import {
   type ScanMode,
   type SiteStatus,
 } from './server/db.ts';
-import { extractCandidatesFromHtml } from './server/extractor.ts';
+import { extractCandidatesFromHtml, mergeCandidates } from './server/extractor.ts';
+import { resolveReviveZones } from './server/revive.ts';
 import { assertSafePublicUrl, fetchPublicHtml } from './server/ssrf.ts';
 
 const app = express();
@@ -693,10 +694,23 @@ app.post('/api/scan', async (req, res) => {
     }
 
     const extracted = extractCandidatesFromHtml(fetched.html, fetched.finalUrl);
+    let finalCandidates = extracted.candidates;
+    if (extracted.reviveZones.length > 0) {
+      const reviveCandidates = await resolveReviveZones({
+        pageUrl: fetched.finalUrl,
+        reviveZones: extracted.reviveZones,
+        reviveScriptUrls: extracted.reviveScriptUrls,
+        scriptSrcs: extracted.scriptSrcs,
+      });
+      if (reviveCandidates.length > 0) {
+        finalCandidates = mergeCandidates(finalCandidates, reviveCandidates, 120);
+      }
+    }
+
     const aiResult = await classifyCandidatesWithAiPool({
       sourceUrl: fetched.finalUrl,
       pageTitle: extracted.pageTitle,
-      candidates: extracted.candidates,
+      candidates: finalCandidates,
       strategy: parsed.data.aiStrategy as AiStrategy,
     });
 
@@ -706,7 +720,7 @@ app.post('/api/scan', async (req, res) => {
       sourceUrl: fetched.finalUrl,
       httpStatus: fetched.httpStatus,
       pageTitle: extracted.pageTitle,
-      totalCandidates: extracted.candidates.length,
+      totalCandidates: finalCandidates.length,
       summary: aiResult.summary,
       durationMs: Date.now() - startedAt,
       aiProvider: aiResult.providerUsed,
@@ -723,7 +737,7 @@ app.post('/api/scan', async (req, res) => {
       estimatedTokens: aiResult.estimatedTokens,
       httpStatus: fetched.httpStatus,
       pageTitle: extracted.pageTitle,
-      totalCandidates: extracted.candidates.length,
+      totalCandidates: finalCandidates.length,
       summary: aiResult.summary,
       ...saved,
       itemsCount: aiResult.items.length,

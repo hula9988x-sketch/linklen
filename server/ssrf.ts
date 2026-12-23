@@ -143,44 +143,57 @@ function looksLikeBotChallenge(status: number, html: string, headers: Headers): 
   return false;
 }
 
-export async function fetchPublicHtml(rawUrl: string): Promise<FetchPageResult> {
+export interface FetchTextOptions {
+  timeoutMs?: number;
+  maxBytes?: number;
+  accept?: string;
+  referer?: string;
+}
+
+export async function fetchPublicText(
+  rawUrl: string,
+  options?: FetchTextOptions
+): Promise<{ finalUrl: string; httpStatus: number; contentType: string; text: string; headers: Headers }> {
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const maxBytes = options?.maxBytes ?? 1 * 1024 * 1024;
   let currentUrl = rawUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const safeUrl = await assertSafePublicUrl(currentUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     let response: Response;
     try {
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: options?.accept ?? '*/*',
+        'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+      };
+      if (options?.referer) {
+        headers.Referer = options.referer;
+      }
       response = await fetch(safeUrl.toString(), {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept:
-            'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-          'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
-          'Cache-Control': 'no-cache',
-        },
+        headers,
       });
     } catch (err) {
       clearTimeout(timer);
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes('abort')) {
-        throw new Error('Hết thời gian chờ kết nối tới website (timeout 12s)');
+        throw new Error(`Hết thời gian chờ kết nối (${timeoutMs}ms)`);
       }
-      throw new Error(`Không thể kết nối tới website: ${message}`);
+      throw new Error(`Không thể kết nối: ${message}`);
     }
 
-    // Handle redirects manually so each hop is validated against private IP ranges
     if (response.status >= 300 && response.status < 400) {
       clearTimeout(timer);
       const location = response.headers.get('location');
       if (!location) {
-        throw new Error(`Trang trả về mã chuyển hướng ${response.status} nhưng không có URL đích`);
+        throw new Error(`Mã chuyển hướng ${response.status} không có URL đích`);
       }
       currentUrl = new URL(location, safeUrl.toString()).toString();
       continue;
@@ -189,7 +202,7 @@ export async function fetchPublicHtml(rawUrl: string): Promise<FetchPageResult> 
     try {
       const contentType = response.headers.get('content-type') || '';
       const reader = response.body?.getReader();
-      let html = '';
+      let text = '';
       if (reader) {
         const decoder = new TextDecoder('utf-8', { fatal: false });
         let total = 0;
@@ -197,29 +210,45 @@ export async function fetchPublicHtml(rawUrl: string): Promise<FetchPageResult> 
           const { done, value } = await reader.read();
           if (done) break;
           total += value.byteLength;
-          if (total > MAX_BYTES) {
+          if (total > maxBytes) {
             await reader.cancel();
             break;
           }
-          html += decoder.decode(value, { stream: true });
+          text += decoder.decode(value, { stream: true });
         }
-        html += decoder.decode();
+        text += decoder.decode();
       } else {
-        html = (await response.text()).slice(0, MAX_BYTES);
+        text = (await response.text()).slice(0, maxBytes);
       }
 
-      const blocked = looksLikeBotChallenge(response.status, html, response.headers);
       return {
         finalUrl: safeUrl.toString(),
         httpStatus: response.status,
         contentType,
-        html,
-        blockedByChallenge: blocked,
+        text,
+        headers: response.headers,
       };
     } finally {
       clearTimeout(timer);
     }
   }
 
-  throw new Error('Website chuyển hướng quá nhiều lần (vượt quá 5 bước)');
+  throw new Error('Chuyển hướng quá nhiều lần (vượt quá 5 bước)');
+}
+
+export async function fetchPublicHtml(rawUrl: string): Promise<FetchPageResult> {
+  const res = await fetchPublicText(rawUrl, {
+    timeoutMs: REQUEST_TIMEOUT_MS,
+    maxBytes: MAX_BYTES,
+    accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  });
+  const blocked = looksLikeBotChallenge(res.httpStatus, res.text, res.headers);
+  return {
+    finalUrl: res.finalUrl,
+    httpStatus: res.httpStatus,
+    contentType: res.contentType,
+    html: res.text,
+    blockedByChallenge: blocked,
+  };
 }
