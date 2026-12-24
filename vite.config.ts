@@ -2,9 +2,14 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  const disableHmr = (process.env.DISABLE_HMR ?? env.DISABLE_HMR) === 'true';
+  const rawHmrPort = Number(process.env.HMR_PORT ?? env.HMR_PORT);
+  const hmrPort = Number.isInteger(rawHmrPort) && rawHmrPort > 0 && rawHmrPort < 65536 ? rawHmrPort : 24688;
+
   return {
     plugins: [
       react(),
@@ -42,9 +47,9 @@ export default defineConfig(() => {
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: disableHmr ? false : {port: hmrPort},
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch: disableHmr ? null : {},
     },
   };
 });
