@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type SiteStatus = 'pending' | 'ok' | 'blocked' | 'error';
+export type SiteStatus = 'pending' | 'ok' | 'blocked' | 'error' | 'inactive';
 export type ScanMode = 'direct_fetch' | 'url_context' | 'html_paste';
 export type LinkCategory =
   | 'banner'
@@ -27,6 +27,11 @@ export type UserLinkStatus = 'active' | 'verified' | 'check' | 'removed';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+export const SCREENSHOTS_DIR = path.resolve(DATA_DIR, 'screenshots');
+if (!fs.existsSync(SCREENSHOTS_DIR)) {
+  fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
 }
 
 const DB_PATH = path.resolve(DATA_DIR, 'linklens.sqlite');
@@ -126,6 +131,39 @@ if (!scanCols.some((c) => c.name === 'ai_provider')) {
 }
 if (!scanCols.some((c) => c.name === 'ai_model')) {
   db.exec("ALTER TABLE scans ADD COLUMN ai_model TEXT NOT NULL DEFAULT 'gemini-helium'");
+}
+
+// Safe migration for site inactive/screenshot fields
+const siteCols = db.prepare('PRAGMA table_info(sites)').all() as Array<{ name: string }>;
+if (!siteCols.some((c) => c.name === 'screenshot_path')) {
+  db.exec('ALTER TABLE sites ADD COLUMN screenshot_path TEXT');
+}
+if (!siteCols.some((c) => c.name === 'inactive_reason')) {
+  db.exec('ALTER TABLE sites ADD COLUMN inactive_reason TEXT');
+}
+if (!siteCols.some((c) => c.name === 'screenshot_updated_at')) {
+  db.exec('ALTER TABLE sites ADD COLUMN screenshot_updated_at TEXT');
+}
+
+// Safe migration for extracted_links redirect trace fields
+const linkCols = db.prepare('PRAGMA table_info(extracted_links)').all() as Array<{ name: string }>;
+if (!linkCols.some((c) => c.name === 'redirect_count')) {
+  db.exec('ALTER TABLE extracted_links ADD COLUMN redirect_count INTEGER');
+}
+if (!linkCols.some((c) => c.name === 'final_url')) {
+  db.exec('ALTER TABLE extracted_links ADD COLUMN final_url TEXT');
+}
+if (!linkCols.some((c) => c.name === 'final_domain')) {
+  db.exec('ALTER TABLE extracted_links ADD COLUMN final_domain TEXT');
+}
+if (!linkCols.some((c) => c.name === 'redirect_chain_json')) {
+  db.exec('ALTER TABLE extracted_links ADD COLUMN redirect_chain_json TEXT');
+}
+if (!linkCols.some((c) => c.name === 'internal_check_status')) {
+  db.exec("ALTER TABLE extracted_links ADD COLUMN internal_check_status TEXT NOT NULL DEFAULT 'pending'");
+}
+if (!linkCols.some((c) => c.name === 'redirect_checked_at')) {
+  db.exec('ALTER TABLE extracted_links ADD COLUMN redirect_checked_at TEXT');
 }
 
 // Seed the two example SEO/Pub domains mentioned by the user only when the table is empty

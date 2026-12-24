@@ -1,8 +1,10 @@
 import {
   Download,
   ExternalLink,
+  GitBranch,
   LayoutGrid,
   List,
+  Loader2,
   Pencil,
   Search,
   Trash2,
@@ -21,6 +23,7 @@ import {
   USER_STATUS_LABELS,
 } from '../types.ts';
 import { BannerThumb } from './BannerThumb.tsx';
+import { RedirectModal } from './RedirectModal.tsx';
 
 interface LinksTabProps {
   mode: 'banners' | 'backlinks';
@@ -55,6 +58,10 @@ export function LinksTab({
   const [editStatus, setEditStatus] = useState('active');
   const [editNote, setEditNote] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const [tracingLinkIds, setTracingLinkIds] = useState<Set<number>>(new Set());
+  const [batchTracing, setBatchTracing] = useState(false);
+  const [redirectModalLink, setRedirectModalLink] = useState<ExtractedLinkRecord | null>(null);
 
   useEffect(() => {
     setCategoryFilter(mode === 'banners' ? 'banners_group' : 'backlinks_group');
@@ -135,6 +142,50 @@ export function LinksTab({
     }
   };
 
+  const handleTraceOne = async (item: ExtractedLinkRecord, openModal = true) => {
+    setTracingLinkIds((prev) => new Set(prev).add(item.id));
+    try {
+      const res = await api.traceLinkRedirects(item.id);
+      setLinks((prev) => prev.map((l) => (l.id === item.id ? res.link : l)));
+      if (openModal || redirectModalLink?.id === item.id) {
+        setRedirectModalLink(res.link);
+      }
+      onNotify(
+        `Đã kiểm tra redirect: ${res.trace.redirectCount} lần chuyển hướng → ${res.trace.finalDomain || '—'}`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kiểm tra redirect thất bại', 'error');
+    } finally {
+      setTracingLinkIds((prev) => {
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+    }
+  };
+
+  const handleTraceBatch = async () => {
+    const uncheckedIds = links
+      .filter((l) => !l.redirect_checked_at)
+      .slice(0, 20)
+      .map((l) => l.id);
+    if (uncheckedIds.length === 0) {
+      onNotify('Tất cả link đang hiển thị đều đã được kiểm tra redirect.', 'success');
+      return;
+    }
+    setBatchTracing(true);
+    try {
+      const res = await api.traceLinksBatch({ linkIds: uncheckedIds });
+      onNotify(`Đã kiểm tra chuỗi redirect cho ${res.traced} liên kết.`, 'success');
+      await loadLinks();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kiểm tra redirect hàng loạt thất bại', 'error');
+    } finally {
+      setBatchTracing(false);
+    }
+  };
+
   const csvHref = `/api/export/csv?category=${encodeURIComponent(
     mode === 'banners' ? 'banners_group' : 'backlinks_group'
   )}${siteFilter !== 'all' ? `&site_id=${encodeURIComponent(siteFilter)}` : ''}`;
@@ -198,6 +249,20 @@ export function LinksTab({
                 <List className="w-3.5 h-3.5" />
               </button>
             </div>
+            <button
+              type="button"
+              disabled={batchTracing || links.length === 0}
+              onClick={() => void handleTraceBatch()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title="Kiểm tra số lần redirect & link đích cuối cùng (tối đa 20 link chưa kiểm tra)"
+            >
+              {batchTracing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <GitBranch className="w-3.5 h-3.5" />
+              )}
+              {batchTracing ? 'Đang check...' : 'Check redirect'}
+            </button>
             <a
               href={csvHref}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
@@ -339,6 +404,35 @@ export function LinksTab({
                       {item.user_note || item.ai_note}
                     </p>
                   )}
+                  <div className="pt-1 flex items-center justify-between gap-2 text-[11px]">
+                    {item.redirect_checked_at ? (
+                      <button
+                        type="button"
+                        onClick={() => setRedirectModalLink(item)}
+                        className="inline-flex items-center gap-1 font-mono text-teal-800 hover:underline truncate"
+                        title={`Domain cuối: ${item.final_domain || '—'} (bấm xem chi tiết)`}
+                      >
+                        <GitBranch className="w-3 h-3 shrink-0" />
+                        <span className="truncate">
+                          {item.redirect_count ?? 0} redirect → {item.final_domain || '—'}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={tracingLinkIds.has(item.id)}
+                        onClick={() => void handleTraceOne(item, true)}
+                        className="inline-flex items-center gap-1 text-slate-500 hover:text-teal-700 disabled:opacity-50"
+                      >
+                        {tracingLinkIds.has(item.id) ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <GitBranch className="w-3 h-3" />
+                        )}
+                        Kiểm tra redirect
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px]">
                   <span
@@ -355,6 +449,22 @@ export function LinksTab({
                     {USER_STATUS_LABELS[item.user_status]}
                   </span>
                   <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={tracingLinkIds.has(item.id)}
+                      onClick={() =>
+                        item.redirect_checked_at ? setRedirectModalLink(item) : void handleTraceOne(item, true)
+                      }
+                      className="p-1.5 text-teal-700 hover:bg-teal-50 disabled:opacity-50 rounded-md"
+                      title="Chi tiết chuỗi redirect"
+                      aria-label="Kiểm tra redirect"
+                    >
+                      {tracingLinkIds.has(item.id) ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <GitBranch className="w-3.5 h-3.5" />
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={() => openEditor(item)}
@@ -429,6 +539,34 @@ export function LinksTab({
                         <div className="text-[11px] font-mono text-slate-400 truncate">
                           {item.target_domain}
                         </div>
+                        <div className="mt-1">
+                          {item.redirect_checked_at ? (
+                            <button
+                              type="button"
+                              onClick={() => setRedirectModalLink(item)}
+                              className="inline-flex items-center gap-1 text-[11px] font-mono text-teal-800 hover:underline truncate max-w-full"
+                            >
+                              <GitBranch className="w-3 h-3 shrink-0" />
+                              <span className="truncate">
+                                {item.redirect_count ?? 0} hop → {item.final_domain || '—'}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={tracingLinkIds.has(item.id)}
+                              onClick={() => void handleTraceOne(item, true)}
+                              className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-teal-700 disabled:opacity-50"
+                            >
+                              {tracingLinkIds.has(item.id) ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <GitBranch className="w-3 h-3" />
+                              )}
+                              Check redirect
+                            </button>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap text-slate-600">
                         <div>{CATEGORY_LABELS[item.category]}</div>
@@ -460,6 +598,22 @@ export function LinksTab({
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={tracingLinkIds.has(item.id)}
+                            onClick={() =>
+                              item.redirect_checked_at ? setRedirectModalLink(item) : void handleTraceOne(item, true)
+                            }
+                            className="p-1.5 text-teal-700 hover:bg-teal-50 disabled:opacity-50 rounded-md"
+                            title="Xem / kiểm tra redirect"
+                            aria-label="Redirect"
+                          >
+                            {tracingLinkIds.has(item.id) ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <GitBranch className="w-3.5 h-3.5" />
+                            )}
+                          </button>
                           <button
                             type="button"
                             onClick={() => openEditor(item)}
@@ -593,6 +747,16 @@ export function LinksTab({
             </form>
           </div>
         </div>
+      )}
+
+      {/* Redirect Chain Modal */}
+      {redirectModalLink && (
+        <RedirectModal
+          link={links.find((l) => l.id === redirectModalLink.id) || redirectModalLink}
+          tracing={tracingLinkIds.has(redirectModalLink.id)}
+          onRetrace={(item) => handleTraceOne(item, true)}
+          onClose={() => setRedirectModalLink(null)}
+        />
       )}
     </div>
   );

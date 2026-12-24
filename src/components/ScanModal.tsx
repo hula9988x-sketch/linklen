@@ -1,15 +1,32 @@
 import { Code2, Globe, Loader2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api } from '../api.ts';
-import { AI_STRATEGY_LABELS, type AiStrategy, type SiteRecord } from '../types.ts';
+import type { ActiveScanJob, AiStrategy, SiteRecord } from '../types.ts';
+import { AI_STRATEGY_LABELS } from '../types.ts';
 
 interface ScanModalProps {
   open: boolean;
   initialTab: 'url' | 'html';
   prefillSite?: SiteRecord | null;
   sites: SiteRecord[];
+  isAnyScanRunning: boolean;
+  activeScanJob: ActiveScanJob | null;
   onClose: () => void;
-  onScanComplete: (message: string, siteId?: number) => void;
+  onStartUrlScan: (payload: {
+    siteId?: number;
+    url?: string;
+    name?: string;
+    group_name?: string;
+    mode?: 'auto' | 'direct_fetch' | 'url_context';
+    aiStrategy?: AiStrategy;
+  }) => Promise<void>;
+  onStartHtmlScan: (payload: {
+    siteId?: number;
+    url: string;
+    html: string;
+    name?: string;
+    group_name?: string;
+    aiStrategy?: AiStrategy;
+  }) => Promise<void>;
 }
 
 export function ScanModal({
@@ -17,8 +34,11 @@ export function ScanModal({
   initialTab,
   prefillSite,
   sites,
+  isAnyScanRunning,
+  activeScanJob,
   onClose,
-  onScanComplete,
+  onStartUrlScan,
+  onStartHtmlScan,
 }: ScanModalProps) {
   const [tab, setTab] = useState<'url' | 'html'>(initialTab);
   const [url, setUrl] = useState('');
@@ -28,7 +48,6 @@ export function ScanModal({
   const [aiStrategy, setAiStrategy] = useState<AiStrategy>('auto');
   const [selectedSiteId, setSelectedSiteId] = useState<string>('');
   const [htmlSource, setHtmlSource] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -64,14 +83,15 @@ export function ScanModal({
 
   const handleSubmitUrl = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAnyScanRunning) return;
     if (!url.trim()) {
       setErrorMsg('Vui lòng nhập URL website cần quét.');
       return;
     }
-    setSubmitting(true);
     setErrorMsg(null);
+    onClose();
     try {
-      const res = await api.scanUrl({
+      await onStartUrlScan({
         siteId: selectedSiteId ? Number(selectedSiteId) : undefined,
         url: url.trim(),
         name: name.trim() || undefined,
@@ -79,25 +99,14 @@ export function ScanModal({
         mode,
         aiStrategy,
       });
-      const via = res.aiProvider ? ` qua ${res.aiProvider.toUpperCase()}` : '';
-      onScanComplete(
-        `Quét hoàn tất${via}: ${res.bannersCount} banner, ${res.backlinksCount} backlink/textlink${res.note ? ` (${res.note})` : ''}`,
-        res.siteId
-      );
-      onClose();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Quét website thất bại';
-      setErrorMsg(msg);
-      if (/cloudflare|waf|chặn|html/i.test(msg)) {
-        // Keep modal open so user can immediately switch to HTML paste tab
-      }
-    } finally {
-      setSubmitting(false);
+    } catch {
+      // Error notification is handled centrally in App.tsx
     }
   };
 
   const handleSubmitHtml = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAnyScanRunning) return;
     if (!url.trim()) {
       setErrorMsg('Vui lòng nhập URL gốc của trang để chuẩn hóa link tương đối.');
       return;
@@ -106,10 +115,10 @@ export function ScanModal({
       setErrorMsg('Vui lòng dán mã nguồn HTML của trang (tối thiểu 20 ký tự).');
       return;
     }
-    setSubmitting(true);
     setErrorMsg(null);
+    onClose();
     try {
-      const res = await api.scanHtml({
+      await onStartHtmlScan({
         siteId: selectedSiteId ? Number(selectedSiteId) : undefined,
         url: url.trim(),
         html: htmlSource,
@@ -117,16 +126,8 @@ export function ScanModal({
         group_name: groupName.trim() || undefined,
         aiStrategy,
       });
-      const via = res.aiProvider ? ` qua ${res.aiProvider.toUpperCase()}` : '';
-      onScanComplete(
-        `Phân tích HTML hoàn tất${via}: ${res.bannersCount} banner, ${res.backlinksCount} backlink/textlink`,
-        res.siteId
-      );
-      onClose();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Phân tích HTML thất bại');
-    } finally {
-      setSubmitting(false);
+    } catch {
+      // Error notification is handled centrally in App.tsx
     }
   };
 
@@ -145,13 +146,29 @@ export function ScanModal({
           <button
             type="button"
             onClick={onClose}
-            disabled={submitting}
             className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors"
             aria-label="Đóng"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {activeScanJob && (
+          <div className="mx-6 mt-4 p-3 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-900 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium truncate">
+                Đang quét: <span className="font-mono">{activeScanJob.label}</span>
+              </span>
+              <span className="font-mono tabular-nums shrink-0">{Math.round(activeScanJob.percent)}%</span>
+            </div>
+            <div className="h-1.5 w-full bg-teal-100 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-teal-700 transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(4, activeScanJob.percent))}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         <div className="px-6 pt-4">
           <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -309,18 +326,17 @@ export function ScanModal({
               <button
                 type="button"
                 onClick={onClose}
-                disabled={submitting}
                 className="px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                Hủy
+                Đóng
               </button>
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={isAnyScanRunning}
                 className="flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {submitting ? 'Đang quét & phân tích AI...' : 'Bắt đầu quét'}
+                {isAnyScanRunning && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isAnyScanRunning ? 'Đang có lượt quét chạy...' : 'Bắt đầu quét'}
               </button>
             </div>
           </form>
@@ -385,18 +401,17 @@ export function ScanModal({
               <button
                 type="button"
                 onClick={onClose}
-                disabled={submitting}
                 className="px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                Hủy
+                Đóng
               </button>
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={isAnyScanRunning}
                 className="flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {submitting ? 'Đang phân tích HTML...' : 'Phân tích bằng AI'}
+                {isAnyScanRunning && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {isAnyScanRunning ? 'Đang có lượt quét chạy...' : 'Phân tích bằng AI'}
               </button>
             </div>
           </form>

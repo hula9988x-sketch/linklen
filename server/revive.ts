@@ -2,7 +2,7 @@ import * as cheerio from 'cheerio';
 import type { CandidateLink, ReviveZoneRef } from './extractor.ts';
 import { fetchPublicText } from './ssrf.ts';
 
-const ASYNC_JS_RE = /(?:https?:)?\/\/([a-z0-9.-]+)(\/[^\s"'`<>)]*\/delivery\/)asyncjs\.php/i;
+const ASYNC_JS_RE = /(?:https?:)?\/\/([a-z0-9.-]+)(\/[^\s"'`<>)]*\/delivery\/)(?:asyncjs|ajs|avw)\.php/i;
 const MAX_SCRIPT_PROBES = 40;
 const SCRIPT_CONCURRENCY = 6;
 const ZONE_BATCH_SIZE = 25;
@@ -20,8 +20,8 @@ function normalizeAsyncSpcEndpoint(rawScriptUrl: string): string | null {
     const normalized = rawScriptUrl.startsWith('//') ? `https:${rawScriptUrl}` : rawScriptUrl;
     const parsed = new URL(normalized);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    if (!/asyncjs\.php$/i.test(parsed.pathname)) return null;
-    parsed.pathname = parsed.pathname.replace(/asyncjs\.php$/i, 'asyncspc.php');
+    if (!/(?:asyncjs|ajs|avw)\.php$/i.test(parsed.pathname)) return null;
+    parsed.pathname = parsed.pathname.replace(/(?:asyncjs|ajs|avw)\.php$/i, 'asyncspc.php');
     parsed.search = '';
     parsed.hash = '';
     return parsed.toString();
@@ -115,24 +115,35 @@ export async function resolveReviveZones(params: {
 }): Promise<CandidateLink[]> {
   if (params.reviveZones.length === 0) return [];
 
-  const asyncSpcUrl = await discoverAsyncSpcUrl(
+  const defaultAsyncSpcUrl = await discoverAsyncSpcUrl(
     params.reviveScriptUrls,
     params.scriptSrcs,
     params.pageUrl
   );
-  if (!asyncSpcUrl) return [];
+
+  // Group zones by normalized asyncspc.php endpoint so multi-adserver pages all resolve
+  const byEndpoint = new Map<string, ReviveZoneRef[]>();
+  for (const zone of params.reviveZones) {
+    const ep = (zone.deliveryUrl ? normalizeAsyncSpcEndpoint(zone.deliveryUrl) : null) || defaultAsyncSpcUrl;
+    if (!ep) continue;
+    const list = byEndpoint.get(ep) || [];
+    list.push(zone);
+    byEndpoint.set(ep, list);
+  }
+  if (byEndpoint.size === 0) return [];
 
   const siteDomain = getHostname(params.pageUrl);
   const results: CandidateLink[] = [];
   const dedup = new Set<string>();
 
-  for (let offset = 0; offset < params.reviveZones.length; offset += ZONE_BATCH_SIZE) {
-    const batch = params.reviveZones.slice(offset, offset + ZONE_BATCH_SIZE);
-    const zoneIdsParam = batch.map((z) => z.zoneId).join('|');
-    const endpoint = new URL(asyncSpcUrl);
-    endpoint.searchParams.set('zones', zoneIdsParam);
-    endpoint.searchParams.set('prefix', 'revive-0-');
-    endpoint.searchParams.set('loc', params.pageUrl);
+  for (const [asyncSpcUrl, zonesForEndpoint] of byEndpoint.entries()) {
+    for (let offset = 0; offset < zonesForEndpoint.length; offset += ZONE_BATCH_SIZE) {
+      const batch = zonesForEndpoint.slice(offset, offset + ZONE_BATCH_SIZE);
+      const zoneIdsParam = batch.map((z) => z.zoneId).join('|');
+      const endpoint = new URL(asyncSpcUrl);
+      endpoint.searchParams.set('zones', zoneIdsParam);
+      endpoint.searchParams.set('prefix', 'revive-0-');
+      endpoint.searchParams.set('loc', params.pageUrl);
 
     try {
       const res = await fetchPublicText(endpoint.toString(), {
@@ -203,10 +214,14 @@ export async function resolveReviveZones(params: {
             const dimMatch = altOrUrl.match(/(?:^|[^0-9])(\d{2,4})\s*[x×X]\s*(\d{2,4})(?:[^0-9]|$)/);
             if (w === '500' && h === '500' && dimMatch) {
               imageSize = `${dimMatch[1]}×${dimMatch[2]}`;
+            } else if (w === '500' && h === '500' && zone.sizeHint) {
+              imageSize = zone.sizeHint;
             } else if (w && h && /^\d+$/.test(w) && /^\d+$/.test(h) && Number(w) > 1 && Number(h) > 1) {
               imageSize = `${w}×${h}`;
             } else if (dimMatch) {
               imageSize = `${dimMatch[1]}×${dimMatch[2]}`;
+            } else if (zone.sizeHint) {
+              imageSize = zone.sizeHint;
             }
           });
 
@@ -249,6 +264,7 @@ export async function resolveReviveZones(params: {
       });
     } catch {
       // Ignore failing zone batch and continue
+    }
     }
   }
 

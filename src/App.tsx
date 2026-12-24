@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   CheckCircle2,
   Code2,
   Database,
@@ -7,19 +8,19 @@ import {
   Image as ImageIcon,
   LayoutDashboard,
   Link2,
+  Loader2,
   Menu,
   ScanSearch,
   X,
-  AlertCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api.ts';
 import { HistoryTab } from './components/HistoryTab.tsx';
 import { LinksTab } from './components/LinksTab.tsx';
 import { OverviewTab } from './components/OverviewTab.tsx';
 import { ScanModal } from './components/ScanModal.tsx';
 import { SitesTab } from './components/SitesTab.tsx';
-import type { OverviewResponse, SiteRecord } from './types.ts';
+import type { ActiveScanJob, AiStrategy, OverviewResponse, SiteRecord } from './types.ts';
 
 type ActiveTab = 'overview' | 'sites' | 'banners' | 'backlinks' | 'history';
 
@@ -53,6 +54,14 @@ export default function App() {
 
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
+  // Centralized cross-tab scan state so switching tabs never resets scan locks or progress
+  const [activeScanJob, setActiveScanJob] = useState<ActiveScanJob | null>(null);
+  const [scanningSiteIds, setScanningSiteIds] = useState<Set<number>>(new Set());
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const scanInFlightRef = useRef(false);
+
+  const isAnyScanRunning = activeScanJob !== null;
+
   const notify = useCallback((message: string, type: 'success' | 'error' = 'success') => {
     setToast({ message, type });
   }, []);
@@ -62,6 +71,45 @@ export default function App() {
     const timer = setTimeout(() => setToast(null), 5000);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  // Smooth progress & elapsed-time ticker while any scan is active
+  useEffect(() => {
+    if (!activeScanJob) {
+      setElapsedSec(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - activeScanJob.startedAt) / 1000);
+      setElapsedSec(elapsed);
+
+      if (activeScanJob.kind === 'single') {
+        setActiveScanJob((prev) => {
+          if (!prev || prev.kind !== 'single' || prev.percent >= 100) return prev;
+          const nextPercent = Math.min(92, prev.percent + (prev.percent < 45 ? 4.5 : prev.percent < 75 ? 2.5 : 1));
+          const stepText =
+            prev.mode === 'html'
+              ? nextPercent < 40
+                ? 'Đang trích xuất banner & liên kết từ mã HTML...'
+                : nextPercent < 80
+                  ? 'Đang phân loại liên kết bằng AI...'
+                  : 'Đang lưu kết quả vào cơ sở dữ liệu...'
+              : prev.mode === 'url_context'
+                ? nextPercent < 65
+                  ? 'Đang truy vấn URL qua AI Context...'
+                  : 'Đang chuẩn hóa & lưu kết quả...'
+                : nextPercent < 32
+                  ? 'Đang tải HTML & kiểm tra tường lửa...'
+                  : nextPercent < 58
+                    ? 'Đang giải mã banner động (RSC / Revive)...'
+                    : nextPercent < 85
+                      ? 'Đang phân loại liên kết bằng AI...'
+                      : 'Đang lưu kết quả vào cơ sở dữ liệu...';
+          return { ...prev, percent: nextPercent, stepText };
+        });
+      }
+    }, 600);
+    return () => clearInterval(timer);
+  }, [activeScanJob?.startedAt, activeScanJob?.kind]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -81,6 +129,195 @@ export default function App() {
     void loadData();
   }, [loadData]);
 
+  const getDomainLabel = (rawUrl?: string, siteId?: number) => {
+    if (siteId) {
+      const found = sites.find((s) => s.id === siteId);
+      if (found) return found.domain;
+    }
+    if (!rawUrl) return 'website';
+    try {
+      const normalized = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : `https://${rawUrl.trim()}`;
+      return new URL(normalized).hostname.replace(/^www\./, '');
+    } catch {
+      return rawUrl.trim();
+    }
+  };
+
+  const finishScanJob = useCallback((showComplete: boolean) => {
+    if (showComplete) {
+      setActiveScanJob((prev) => (prev ? { ...prev, percent: 100, stepText: 'Hoàn tất!' } : null));
+      setTimeout(() => {
+        setActiveScanJob(null);
+        scanInFlightRef.current = false;
+      }, 450);
+    } else {
+      setActiveScanJob(null);
+      scanInFlightRef.current = false;
+    }
+  }, []);
+
+  const runUrlScan = useCallback(
+    async (payload: {
+      siteId?: number;
+      url?: string;
+      name?: string;
+      group_name?: string;
+      mode?: 'auto' | 'direct_fetch' | 'url_context';
+      aiStrategy?: AiStrategy;
+    }) => {
+      if (scanInFlightRef.current) return;
+      scanInFlightRef.current = true;
+      const label = getDomainLabel(payload.url, payload.siteId);
+      const startedAt = Date.now();
+      const jobMode = payload.mode === 'url_context' ? 'url_context' : 'url';
+
+      setActiveScanJob({
+        kind: 'single',
+        label,
+        mode: jobMode,
+        percent: 12,
+        stepText: jobMode === 'url_context' ? 'Đang khởi tạo AI URL Context...' : 'Đang kết nối & tải HTML trang...',
+        startedAt,
+      });
+      if (payload.siteId) {
+        setScanningSiteIds(new Set([payload.siteId]));
+      }
+
+      try {
+        const res = await api.scanUrl(payload);
+        const via = res.aiProvider ? ` qua ${res.aiProvider.toUpperCase()}` : '';
+        notify(
+          `Đã quét ${label}${via}: ${res.bannersCount} banner, ${res.backlinksCount} backlink/textlink${res.note ? ` (${res.note})` : ''}`,
+          'success'
+        );
+        await loadData();
+        finishScanJob(true);
+      } catch (err) {
+        notify(`${label}: ${err instanceof Error ? err.message : 'Quét website thất bại'}`, 'error');
+        await loadData();
+        finishScanJob(false);
+        throw err;
+      } finally {
+        setScanningSiteIds(new Set());
+      }
+    },
+    [finishScanJob, loadData, notify, sites]
+  );
+
+  const runHtmlScan = useCallback(
+    async (payload: {
+      siteId?: number;
+      url: string;
+      html: string;
+      name?: string;
+      group_name?: string;
+      aiStrategy?: AiStrategy;
+    }) => {
+      if (scanInFlightRef.current) return;
+      scanInFlightRef.current = true;
+      const label = getDomainLabel(payload.url, payload.siteId);
+      const startedAt = Date.now();
+
+      setActiveScanJob({
+        kind: 'single',
+        label,
+        mode: 'html',
+        percent: 15,
+        stepText: 'Đang trích xuất banner & liên kết từ mã HTML...',
+        startedAt,
+      });
+      if (payload.siteId) {
+        setScanningSiteIds(new Set([payload.siteId]));
+      }
+
+      try {
+        const res = await api.scanHtml(payload);
+        const via = res.aiProvider ? ` qua ${res.aiProvider.toUpperCase()}` : '';
+        notify(
+          `Phân tích HTML ${label} hoàn tất${via}: ${res.bannersCount} banner, ${res.backlinksCount} backlink/textlink${res.note ? ` (${res.note})` : ''}`,
+          'success'
+        );
+        await loadData();
+        finishScanJob(true);
+      } catch (err) {
+        notify(`${label}: ${err instanceof Error ? err.message : 'Phân tích HTML thất bại'}`, 'error');
+        await loadData();
+        finishScanJob(false);
+        throw err;
+      } finally {
+        setScanningSiteIds(new Set());
+      }
+    },
+    [finishScanJob, loadData, notify, sites]
+  );
+
+  const runScanOneSite = useCallback(
+    async (site: SiteRecord) => {
+      await runUrlScan({ siteId: site.id, url: site.url, mode: 'auto' });
+    },
+    [runUrlScan]
+  );
+
+  const runScanAllSites = useCallback(
+    async (list: SiteRecord[]) => {
+      if (scanInFlightRef.current || list.length === 0) return;
+      scanInFlightRef.current = true;
+      const startedAt = Date.now();
+      let okCount = 0;
+      let failCount = 0;
+
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        const percent = Math.round(((i + 0.15) / list.length) * 100);
+        setScanningSiteIds(new Set([s.id]));
+        setActiveScanJob({
+          kind: 'batch',
+          label: s.domain,
+          mode: 'url',
+          percent,
+          stepText: `Đang quét ${s.domain} (${i + 1}/${list.length})...`,
+          startedAt,
+          current: i + 1,
+          total: list.length,
+          okCount,
+          failCount,
+        });
+
+        try {
+          await api.scanUrl({ siteId: s.id, mode: 'auto' });
+          okCount++;
+        } catch {
+          failCount++;
+        }
+
+        setActiveScanJob({
+          kind: 'batch',
+          label: s.domain,
+          mode: 'url',
+          percent: Math.round(((i + 1) / list.length) * 100),
+          stepText:
+            i + 1 < list.length
+              ? `Đã xong ${s.domain}, chuyển sang site tiếp theo...`
+              : 'Đang cập nhật dữ liệu tổng hợp...',
+          startedAt,
+          current: i + 1,
+          total: list.length,
+          okCount,
+          failCount,
+        });
+      }
+
+      setScanningSiteIds(new Set());
+      await loadData();
+      finishScanJob(true);
+      notify(
+        `Quét hàng loạt hoàn tất: ${okCount} thành công, ${failCount} bị chặn/lỗi.`,
+        failCount > 0 && okCount === 0 ? 'error' : 'success'
+      );
+    },
+    [finishScanJob, loadData, notify]
+  );
+
   const openScanModal = (tab: 'url' | 'html', site?: SiteRecord | null) => {
     setScanModalTab(tab);
     setScanPrefillSite(site || null);
@@ -91,11 +328,6 @@ export default function App() {
     setLinksSiteFilter(siteId);
     setActiveTab(tab);
     setMobileMenuOpen(false);
-  };
-
-  const handleScanComplete = (msg: string) => {
-    notify(msg, 'success');
-    void loadData();
   };
 
   const currentNav = NAV_ITEMS.find((item) => item.id === activeTab) || NAV_ITEMS[0];
@@ -206,22 +438,73 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
+              disabled={isAnyScanRunning}
               onClick={() => openScanModal('html')}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <Code2 className="w-3.5 h-3.5" />
               Quét HTML
             </button>
             <button
               type="button"
+              disabled={isAnyScanRunning}
               onClick={() => openScanModal('url')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              <ScanSearch className="w-3.5 h-3.5" />
-              Quét site mới
+              {isAnyScanRunning ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ScanSearch className="w-3.5 h-3.5" />
+              )}
+              {isAnyScanRunning && activeScanJob
+                ? activeScanJob.kind === 'batch' && activeScanJob.total
+                  ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}`
+                  : `Đang quét ${Math.round(activeScanJob.percent)}%`
+                : 'Quét site mới'}
             </button>
           </div>
         </header>
+
+        {/* Global Persistent Scan Progress Bar (visible across all tabs) */}
+        {activeScanJob && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="sticky top-14 z-20 bg-teal-50/95 backdrop-blur border-b border-teal-200 px-4 lg:px-8 py-2.5"
+          >
+            <div className="max-w-[1440px] mx-auto space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-teal-950">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 text-teal-700 animate-spin shrink-0" />
+                  <span className="font-semibold truncate">
+                    {activeScanJob.kind === 'batch' && activeScanJob.total
+                      ? `Quét hàng loạt (${activeScanJob.current}/${activeScanJob.total})`
+                      : 'Đang quét'}
+                    : <span className="font-mono font-medium">{activeScanJob.label}</span>
+                  </span>
+                  <span className="hidden md:inline text-teal-800/80 truncate">
+                    — {activeScanJob.stepText}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 font-mono text-[11px] text-teal-900 tabular-nums shrink-0">
+                  {activeScanJob.kind === 'batch' && (
+                    <span>
+                      {activeScanJob.okCount ?? 0} OK · {activeScanJob.failCount ?? 0} lỗi
+                    </span>
+                  )}
+                  <span>{elapsedSec}s</span>
+                  <span className="font-semibold">{Math.round(activeScanJob.percent)}%</span>
+                </div>
+              </div>
+              <div className="h-1.5 w-full bg-teal-200/70 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-teal-700 transition-all duration-300 ease-out"
+                  style={{ width: `${Math.min(100, Math.max(4, activeScanJob.percent))}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Page Body */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
@@ -257,11 +540,12 @@ export default function App() {
             <OverviewTab
               data={overview}
               loading={loading}
+              isAnyScanRunning={isAnyScanRunning}
+              activeScanJob={activeScanJob}
               onRefresh={loadData}
               onNavigateTab={handleNavigate}
               onOpenHtmlScan={() => openScanModal('html')}
-              onScanComplete={handleScanComplete}
-              onError={(msg) => notify(msg, 'error')}
+              onQuickScan={runUrlScan}
             />
           )}
 
@@ -269,6 +553,11 @@ export default function App() {
             <SitesTab
               sites={sites}
               loading={loading}
+              isAnyScanRunning={isAnyScanRunning}
+              scanningSiteIds={scanningSiteIds}
+              activeScanJob={activeScanJob}
+              onScanOne={runScanOneSite}
+              onScanAll={runScanAllSites}
               onRefresh={loadData}
               onOpenHtmlForSite={(site) => openScanModal('html', site)}
               onViewLinksForSite={(siteId, mode) => handleNavigate(mode, siteId)}
@@ -297,8 +586,11 @@ export default function App() {
         initialTab={scanModalTab}
         prefillSite={scanPrefillSite}
         sites={sites}
+        isAnyScanRunning={isAnyScanRunning}
+        activeScanJob={activeScanJob}
         onClose={() => setScanModalOpen(false)}
-        onScanComplete={handleScanComplete}
+        onStartUrlScan={runUrlScan}
+        onStartHtmlScan={runHtmlScan}
       />
     </div>
   );

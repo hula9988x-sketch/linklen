@@ -1,4 +1,4 @@
-export type SiteStatus = 'pending' | 'ok' | 'blocked' | 'error';
+export type SiteStatus = 'pending' | 'ok' | 'blocked' | 'error' | 'inactive';
 export type ScanMode = 'direct_fetch' | 'url_context' | 'html_paste';
 export type AiProvider = 'gemini' | 'groq' | 'grok';
 export type AiStrategy = 'auto' | 'gemini_first' | 'groq_first' | 'grok_first';
@@ -35,12 +35,25 @@ export interface SiteRecord {
   last_error: string | null;
   last_scan_mode: ScanMode | null;
   created_at: string;
+  screenshot_path?: string | null;
+  inactive_reason?: string | null;
+  screenshot_updated_at?: string | null;
   banner_count?: number;
   backlink_count?: number;
   affiliate_count?: number;
   dofollow_count?: number;
   nofollow_count?: number;
   total_links?: number;
+}
+
+export interface RedirectHop {
+  step: number;
+  url: string;
+  domain: string;
+  status: number | null;
+  kind: 'start' | 'http' | 'meta' | 'js' | 'final' | 'error';
+  location?: string;
+  error?: string;
 }
 
 export interface ExtractedLinkRecord {
@@ -68,6 +81,12 @@ export interface ExtractedLinkRecord {
   user_status: UserLinkStatus;
   user_note: string;
   created_at: string;
+  redirect_count?: number | null;
+  final_url?: string | null;
+  final_domain?: string | null;
+  redirect_chain_json?: string | null;
+  internal_check_status?: 'pending' | 'internal' | 'external';
+  redirect_checked_at?: string | null;
 }
 
 export interface ScanRecord {
@@ -93,16 +112,35 @@ export interface ScanRecord {
   created_at: string;
 }
 
+export interface ActiveScanJob {
+  kind: 'single' | 'batch';
+  label: string;
+  mode: 'url' | 'html' | 'url_context';
+  percent: number;
+  stepText: string;
+  startedAt: number;
+  current?: number;
+  total?: number;
+  okCount?: number;
+  failCount?: number;
+}
+
 export interface AiPoolStatus {
   totalConfiguredKeys: number;
   totalAvailableKeys: number;
+  totalConfiguredSlots?: number;
+  totalAvailableSlots?: number;
   providers: Array<{
     provider: AiProvider;
     label: string;
     configuredKeys: number;
     availableKeys: number;
     cooldownKeys: number;
+    configuredSlots?: number;
+    availableSlots?: number;
+    cooldownSlots?: number;
     model: string;
+    models?: string[];
     envHint: string;
   }>;
   usage: Array<{
@@ -236,8 +274,9 @@ export const USER_STATUS_LABELS: Record<UserLinkStatus, string> = {
 export const SITE_STATUS_LABELS: Record<SiteStatus, string> = {
   pending: 'Chưa quét',
   ok: 'Hoàn tất',
+  inactive: 'Inactive (trống)',
   blocked: 'Bị chặn / WAF',
-  error: 'Lỗi kết nối',
+  error: 'Bị lỗi',
 };
 
 export const SCAN_MODE_LABELS: Record<ScanMode, string> = {

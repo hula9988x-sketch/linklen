@@ -27,6 +27,8 @@ export interface ReviveZoneRef {
   brand: string;
   alt: string;
   placement: PlacementType;
+  sizeHint?: string | null;
+  deliveryUrl?: string | null;
 }
 
 export interface PageExtractionResult {
@@ -153,6 +155,9 @@ function inferPlacement($: cheerio.CheerioAPI, el: Element): {
       if (firstClasses) traits.push(`.${firstClasses.slice(0, 48)}`);
     }
 
+    if ($(current).attr('data-linklens-popup-ad') === '1') {
+      return { placement: 'popup', contextHint: traits.slice(0, 3).join(' ') };
+    }
     if (/catfish|bottom-ad|ad-bottom|sticky-bottom/.test(combined)) {
       return { placement: 'catfish', contextHint: traits.slice(0, 3).join(' ') };
     }
@@ -211,12 +216,12 @@ export function inferPlacementFromSlotKey(slotKey: string): PlacementType {
   const lower = slotKey.toLowerCase();
   if (/catfish|footer.*popup|bottom.*ad|sticky.*bottom/.test(lower)) return 'catfish';
   if (/popup|modal|lightbox|interstitial/.test(lower)) return 'popup';
-  if (/left|right|float|sticky/.test(lower)) return 'floating_side';
-  if (/top|header|masthead/.test(lower)) return 'header';
+  if (/balloon|left|right|float|sticky/.test(lower)) return 'floating_side';
+  if (/leaderboard|top|header|masthead/.test(lower)) return 'header';
   if (/sidebar|side-col|widget/.test(lower)) return 'sidebar';
   if (/footer|colophon/.test(lower)) return 'footer';
   if (/menu|navbar|nav/.test(lower)) return 'menu';
-  if (/live|index|content|middle|article|home/.test(lower)) return 'in_content';
+  if (/live|index|content|middle|article|home|post_|pre_|news|exclusive/.test(lower)) return 'in_content';
   return 'unknown';
 }
 
@@ -279,32 +284,57 @@ function extractNextFStrings(scriptContent: string): string[] {
   return out;
 }
 
-function collectReviveFromString(
-  raw: string,
-  meta: { slotKey: string; brand: string; alt: string; placement: PlacementType },
-  reviveMap: Map<string, ReviveZoneRef>
-) {
-  const re = /data-revive-zoneid\s*=\s*['"]?(\d+)['"]?[^>]*data-revive-id\s*=\s*['"]?([a-f0-9]{16,64})['"]?/gi;
-  for (const m of raw.matchAll(re)) {
-    const zoneId = m[1];
-    const reviveId = m[2];
-    if (!reviveMap.has(zoneId)) {
-      reviveMap.set(zoneId, {
-        zoneId,
-        reviveId,
-        slotKey: meta.slotKey,
-        brand: meta.brand,
-        alt: meta.alt,
-        placement: meta.placement,
-      });
+function extractReviveDeliveryUrl(raw: string): string | null {
+  const match = raw.match(
+    /(?:https?:)?\/\/[a-z0-9.-]+\/[^\s"'`<>)]*\/delivery\/(?:asyncjs|ajs|avw)\.php/i
+  );
+  if (!match) return null;
+  return match[0].startsWith('//') ? `https:${match[0]}` : match[0];
+}
+
+function inferBrandFromSlotName(slotName: string): string {
+  // e.g. "Home - TopLeaderboard - Slot1 - B52" -> "B52"
+  const parts = slotName.split(/\s*-\s*/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const tail = parts[parts.length - 1];
+    if (
+      tail &&
+      tail.length <= 24 &&
+      !/^(?:slot\s*\d+|catfish|balloon|desktop|mobile|top|bottom|popup|banner|home|allpages)(?:\s+slot\s*\d+)?$/i.test(tail)
+    ) {
+      return tail;
     }
   }
-  // Handle reversed attribute order
-  const reRev = /data-revive-id\s*=\s*['"]?([a-f0-9]{16,64})['"]?[^>]*data-revive-zoneid\s*=\s*['"]?(\d+)['"]?/gi;
-  for (const m of raw.matchAll(reRev)) {
-    const reviveId = m[1];
-    const zoneId = m[2];
-    if (!reviveMap.has(zoneId)) {
+  return '';
+}
+
+function formatBoxSize(box: unknown): string | null {
+  if (!box || typeof box !== 'object') return null;
+  const rec = box as Record<string, unknown>;
+  const w = Number(rec.w);
+  const h = Number(rec.h);
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 1 && h > 1) {
+    return `${Math.round(w)}×${Math.round(h)}`;
+  }
+  return null;
+}
+
+function collectReviveFromString(
+  raw: string,
+  meta: {
+    slotKey: string;
+    brand: string;
+    alt: string;
+    placement: PlacementType;
+    sizeHint?: string | null;
+    deliveryUrl?: string | null;
+  },
+  reviveMap: Map<string, ReviveZoneRef>
+) {
+  const deliveryUrl = meta.deliveryUrl || extractReviveDeliveryUrl(raw);
+  const upsert = (zoneId: string, reviveId: string) => {
+    const existing = reviveMap.get(zoneId);
+    if (!existing) {
       reviveMap.set(zoneId, {
         zoneId,
         reviveId,
@@ -312,8 +342,70 @@ function collectReviveFromString(
         brand: meta.brand,
         alt: meta.alt,
         placement: meta.placement,
+        sizeHint: meta.sizeHint ?? null,
+        deliveryUrl,
       });
+      return;
     }
+    // Enrich placeholder entries discovered without slot metadata
+    if (!existing.slotKey && meta.slotKey) existing.slotKey = meta.slotKey;
+    if (!existing.brand && meta.brand) existing.brand = meta.brand;
+    if (!existing.alt && meta.alt) existing.alt = meta.alt;
+    if (existing.placement === 'unknown' && meta.placement !== 'unknown') {
+      existing.placement = meta.placement;
+    }
+    if (!existing.sizeHint && meta.sizeHint) existing.sizeHint = meta.sizeHint;
+    if (!existing.deliveryUrl && deliveryUrl) existing.deliveryUrl = deliveryUrl;
+    if (!existing.reviveId && reviveId) existing.reviveId = reviveId;
+  };
+
+  // Async Revive invocation tags (data-revive-zoneid + data-revive-id)
+  const re = /data-revive-zoneid\s*=\s*['"]?(\d+)['"]?[^>]*data-revive-id\s*=\s*['"]?([a-f0-9]{16,64})['"]?/gi;
+  for (const m of raw.matchAll(re)) {
+    upsert(m[1], m[2]);
+  }
+  const reRev = /data-revive-id\s*=\s*['"]?([a-f0-9]{16,64})['"]?[^>]*data-revive-zoneid\s*=\s*['"]?(\d+)['"]?/gi;
+  for (const m of raw.matchAll(reRev)) {
+    upsert(m[2], m[1]);
+  }
+
+  // Classic Revive v5 Javascript/noscript tags (ajs.php?zoneid=..., avw.php?zoneid=...)
+  if (deliveryUrl || /ajs\.php|avw\.php|Revive Adserver/i.test(raw)) {
+    for (const m of raw.matchAll(/[?&]zoneid=(\d+)/gi)) {
+      upsert(m[1], '');
+    }
+  }
+}
+
+function indexRscTextChunks(rawChunk: string, rscTextMap: Map<string, string>) {
+  // Next.js RSC raw text entries look like: `101:T4fc,<exact byteLen UTF-8 bytes>` (no guaranteed newline separator)
+  const buf = Buffer.from(rawChunk, 'utf8');
+  let pos = 0;
+  const headerRe = /^([0-9a-f]+):T([0-9a-f]+),/;
+
+  while (pos < buf.length) {
+    const sliceStr = buf.subarray(pos, Math.min(buf.length, pos + 40)).toString('utf8');
+    const match = sliceStr.match(headerRe);
+    if (match) {
+      const id = match[1];
+      const byteLen = Number.parseInt(match[2], 16);
+      const headerBytes = Buffer.byteLength(match[0], 'utf8');
+      const bodyStart = pos + headerBytes;
+      const bodyEnd = bodyStart + byteLen;
+      if (Number.isFinite(byteLen) && byteLen > 0 && bodyEnd <= buf.length) {
+        const body = buf.subarray(bodyStart, bodyEnd).toString('utf8');
+        if (!rscTextMap.has(id)) {
+          rscTextMap.set(id, body);
+        }
+        pos = bodyEnd;
+        if (buf[pos] === 0x0a) pos++;
+        continue;
+      }
+    }
+
+    const nextNl = buf.indexOf(0x0a, pos);
+    if (nextNl === -1) break;
+    pos = nextNl + 1;
   }
 }
 
@@ -329,7 +421,9 @@ function walkEmbeddedAdObject(
   },
   pushCandidate: (item: Omit<CandidateLink, 'id'>) => void,
   reviveMap: Map<string, ReviveZoneRef>,
-  visited: Set<unknown>
+  visited: Set<unknown>,
+  rscTextMap: Map<string, string>,
+  reviveScriptUrls: Set<string>
 ) {
   if (!node || typeof node !== 'object' || ctx.depth > 14) return;
   if (visited.has(node)) return;
@@ -337,7 +431,15 @@ function walkEmbeddedAdObject(
 
   if (Array.isArray(node)) {
     for (const item of node) {
-      walkEmbeddedAdObject(item, { ...ctx, depth: ctx.depth + 1 }, pushCandidate, reviveMap, visited);
+      walkEmbeddedAdObject(
+        item,
+        { ...ctx, depth: ctx.depth + 1 },
+        pushCandidate,
+        reviveMap,
+        visited,
+        rscTextMap,
+        reviveScriptUrls
+      );
     }
     return;
   }
@@ -349,8 +451,10 @@ function walkEmbeddedAdObject(
       : ctx.brand;
   const placement = inferPlacementFromSlotKey(ctx.slotKey);
 
-  // 1. Revive Adserver invocation snippets inside embedded JSON
-  if (typeof obj.invocation === 'string' && obj.invocation.includes('data-revive-zoneid')) {
+  // 1a. Revive Adserver invocation snippets inside embedded JSON
+  if (typeof obj.invocation === 'string' && (obj.invocation.includes('data-revive-zoneid') || obj.invocation.includes('zoneid='))) {
+    const deliv = extractReviveDeliveryUrl(obj.invocation);
+    if (deliv) reviveScriptUrls.add(deliv);
     collectReviveFromString(
       obj.invocation,
       {
@@ -358,9 +462,122 @@ function walkEmbeddedAdObject(
         brand: nextBrand,
         alt: typeof obj.alt === 'string' ? cleanText(obj.alt, 100) : '',
         placement: inferPlacementFromSlotKey(typeof obj.zoneId === 'string' ? obj.zoneId : ctx.slotKey),
+        deliveryUrl: deliv,
       },
       reviveMap
     );
+  }
+
+  // 1b. Next.js RSC slot objects referencing text chunks via `"banner_js": "$101"` / `"variants": { "mobile": "$102" }`
+  if (obj.item && typeof obj.item === 'object' && !Array.isArray(obj.item)) {
+    const posStr = typeof obj.position === 'string' ? obj.position : '';
+    const desktopSize = formatBoxSize(obj.desktopBox);
+    const mobileSize = formatBoxSize(obj.mobileBox);
+    const slotPlacement = posStr ? inferPlacementFromSlotKey(posStr) : placement;
+
+    const inspectSlotItem = (rawItem: unknown) => {
+      if (!rawItem || typeof rawItem !== 'object') return;
+      const item = rawItem as Record<string, unknown>;
+      const nameStr = typeof item.name === 'string' ? cleanText(item.name, 100) : '';
+      const brandStr = nextBrand || inferBrandFromSlotName(nameStr);
+
+      const resolveRef = (val: unknown): string | null => {
+        if (typeof val !== 'string') return null;
+        if (val.startsWith('$')) return rscTextMap.get(val.slice(1)) || null;
+        return val.includes('zoneid=') || val.includes('data-revive-zoneid') ? val : null;
+      };
+
+      const desktopTag = resolveRef(item.banner_js);
+      if (desktopTag) {
+        const deliv = extractReviveDeliveryUrl(desktopTag);
+        if (deliv) reviveScriptUrls.add(deliv);
+        collectReviveFromString(
+          desktopTag,
+          {
+            slotKey: posStr || ctx.slotKey,
+            brand: brandStr,
+            alt: nameStr,
+            placement: slotPlacement,
+            sizeHint: desktopSize,
+            deliveryUrl: deliv,
+          },
+          reviveMap
+        );
+      }
+
+      if (item.variants && typeof item.variants === 'object') {
+        const variants = item.variants as Record<string, unknown>;
+        const mobileTag = resolveRef(variants.mobile);
+        if (mobileTag) {
+          const deliv = extractReviveDeliveryUrl(mobileTag);
+          if (deliv) reviveScriptUrls.add(deliv);
+          collectReviveFromString(
+            mobileTag,
+            {
+              slotKey: posStr ? `${posStr}:mobile` : ctx.slotKey,
+              brand: brandStr,
+              alt: nameStr ? `${nameStr} (Mobile)` : '',
+              placement: slotPlacement,
+              sizeHint: mobileSize || desktopSize,
+              deliveryUrl: deliv,
+            },
+            reviveMap
+          );
+        }
+      }
+    };
+
+    if (Array.isArray(obj.item)) {
+      obj.item.forEach(inspectSlotItem);
+    } else {
+      inspectSlotItem(obj.item);
+    }
+  }
+  if (Array.isArray(obj.items) && typeof obj.position === 'string') {
+    const posStr = obj.position;
+    const desktopSize = formatBoxSize(obj.desktopBox);
+    const mobileSize = formatBoxSize(obj.mobileBox);
+    const slotPlacement = inferPlacementFromSlotKey(posStr);
+    for (const rawItem of obj.items) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      const nameStr = typeof item.name === 'string' ? cleanText(item.name, 100) : '';
+      const brandStr = nextBrand || inferBrandFromSlotName(nameStr);
+      const resolveRef = (val: unknown): string | null => {
+        if (typeof val !== 'string') return null;
+        if (val.startsWith('$')) return rscTextMap.get(val.slice(1)) || null;
+        return val.includes('zoneid=') || val.includes('data-revive-zoneid') ? val : null;
+      };
+      const dTag = resolveRef(item.banner_js);
+      if (dTag) {
+        const deliv = extractReviveDeliveryUrl(dTag);
+        if (deliv) reviveScriptUrls.add(deliv);
+        collectReviveFromString(
+          dTag,
+          { slotKey: posStr, brand: brandStr, alt: nameStr, placement: slotPlacement, sizeHint: desktopSize, deliveryUrl: deliv },
+          reviveMap
+        );
+      }
+      if (item.variants && typeof item.variants === 'object') {
+        const mTag = resolveRef((item.variants as Record<string, unknown>).mobile);
+        if (mTag) {
+          const deliv = extractReviveDeliveryUrl(mTag);
+          if (deliv) reviveScriptUrls.add(deliv);
+          collectReviveFromString(
+            mTag,
+            {
+              slotKey: `${posStr}:mobile`,
+              brand: brandStr,
+              alt: nameStr ? `${nameStr} (Mobile)` : '',
+              placement: slotPlacement,
+              sizeHint: mobileSize || desktopSize,
+              deliveryUrl: deliv,
+            },
+            reviveMap
+          );
+        }
+      }
+    }
   }
 
   // 2. Direct banner / CTA objects inside ad-slot configs
@@ -473,7 +690,9 @@ function walkEmbeddedAdObject(
       },
       pushCandidate,
       reviveMap,
-      visited
+      visited,
+      rscTextMap,
+      reviveScriptUrls
     );
   }
 }
@@ -509,63 +728,9 @@ function extractEmbeddedPayloads(
   });
 
   const visited = new Set<unknown>();
-  const scanJsonRoot = (text: string) => {
-    // Check for any asyncjs.php references
-    for (const m of text.matchAll(/(?:https?:)?\/\/[a-z0-9.-]+\/[^\s"'`<>)]*asyncjs\.php/gi)) {
-      const normalized = m[0].startsWith('//') ? `https:${m[0]}` : m[0];
-      reviveScriptUrls.add(normalized);
-    }
-
-    // Look for embedded JSON arrays/objects that actually mention ad/banner/revive/href+src keys
-    if (!/(data-revive-zoneid|"href"\s*:|"invocation"\s*:|adlink|banner|slot)/i.test(text)) {
-      return;
-    }
-
-    // Fast direct parse when the whole string is JSON (e.g. __NEXT_DATA__)
-    const trimmed = text.trim();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      try {
-        walkEmbeddedAdObject(
-          JSON.parse(trimmed),
-          { baseUrl, siteDomain, brand: '', slotKey: '', depth: 0, inAdContext: false },
-          pushCandidate,
-          reviveMap,
-          visited
-        );
-        return;
-      } catch {
-        // Fall through to targeted JSON object extraction
-      }
-    }
-
-    // Targeted extraction for Next.js RSC lines containing `"data":[` or `"config":{` or `revive`
-    const keyRe = /"(?:data|config|ads|banners|slots|items)"\s*:\s*([\[{])/g;
-    for (const m of text.matchAll(keyRe)) {
-      const valIdx = (m.index ?? 0) + m[0].length - 1;
-      const parsed = extractBalancedJson(text, valIdx);
-      if (parsed) {
-        walkEmbeddedAdObject(
-          parsed,
-          {
-            baseUrl,
-            siteDomain,
-            brand: '',
-            slotKey: m[0].includes('ads') || m[0].includes('banner') ? 'banner' : '',
-            depth: 0,
-            inAdContext: /"ads"|"banners"|"slots"/i.test(m[0]),
-          },
-          pushCandidate,
-          reviveMap,
-          visited
-        );
-      }
-    }
-
-    // Catch standalone revive tags embedded in raw inline scripts
-    if (text.includes('data-revive-zoneid')) {
-      collectReviveFromString(text, { slotKey: '', brand: '', alt: '', placement: 'unknown' }, reviveMap);
-    }
-  };
+  const rscTextMap = new Map<string, string>();
+  const rscChunks: string[] = [];
+  const rawInlineScripts: string[] = [];
 
   $('script').each((_, node) => {
     const $s = $(node);
@@ -575,7 +740,7 @@ function extractEmbeddedPayloads(
         const resolved = new URL(src.startsWith('//') ? `https:${src}` : src, baseUrl);
         if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
           const resolvedStr = resolved.toString();
-          if (/asyncjs\.php/i.test(resolved.pathname)) {
+          if (/(asyncjs|ajs)\.php/i.test(resolved.pathname)) {
             reviveScriptUrls.add(resolvedStr);
           } else {
             const scriptDomain = getHostname(resolvedStr);
@@ -596,12 +761,112 @@ function extractEmbeddedPayloads(
     if (content.includes('__next_f.push(')) {
       const chunks = extractNextFStrings(content);
       for (const chunk of chunks) {
-        scanJsonRoot(chunk);
+        rscChunks.push(chunk);
+        indexRscTextChunks(chunk, rscTextMap);
       }
     } else {
-      scanJsonRoot(content);
+      rawInlineScripts.push(content);
     }
   });
+
+  // Also capture classic Revive delivery URLs directly from <noscript><img src=".../avw.php?zoneid=..."></noscript>
+  $('noscript').each((_, node) => {
+    const html = $(node).html() || '';
+    if (/zoneid=/i.test(html) || /avw\.php/i.test(html)) {
+      const deliv = extractReviveDeliveryUrl(html);
+      if (deliv) reviveScriptUrls.add(deliv);
+      collectReviveFromString(
+        html,
+        { slotKey: '', brand: '', alt: '', placement: inferPlacement($, node).placement, deliveryUrl: deliv },
+        reviveMap
+      );
+    }
+  });
+
+  const scanJsonRoot = (text: string) => {
+    // Capture any asyncjs.php / ajs.php / avw.php references
+    for (const m of text.matchAll(/(?:https?:)?\/\/[a-z0-9.-]+\/[^\s"'`<>)]*\/delivery\/(?:asyncjs|ajs|avw)\.php/gi)) {
+      const normalized = m[0].startsWith('//') ? `https:${m[0]}` : m[0];
+      reviveScriptUrls.add(normalized);
+    }
+
+    if (!/(data-revive-zoneid|"href"\s*:|"invocation"\s*:|"banner_js"\s*:|zoneid=|adlink|banner|slot)/i.test(text)) {
+      return;
+    }
+
+    const trimmed = text.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        walkEmbeddedAdObject(
+          JSON.parse(trimmed),
+          { baseUrl, siteDomain, brand: '', slotKey: '', depth: 0, inAdContext: false },
+          pushCandidate,
+          reviveMap,
+          visited,
+          rscTextMap,
+          reviveScriptUrls
+        );
+        return;
+      } catch {
+        // Fall through to targeted JSON object extraction
+      }
+    }
+
+    // Parse Next.js RSC slot objects containing `"banner_js":"$..."` + `"position":"..."`
+    const slotObjRe = /\{"item":\{"uid":|\{"items":\[\{"uid":/g;
+    for (const m of text.matchAll(slotObjRe)) {
+      const parsed = extractBalancedJson(text, m.index ?? 0);
+      if (parsed) {
+        walkEmbeddedAdObject(
+          parsed,
+          { baseUrl, siteDomain, brand: '', slotKey: 'banner', depth: 0, inAdContext: true },
+          pushCandidate,
+          reviveMap,
+          visited,
+          rscTextMap,
+          reviveScriptUrls
+        );
+      }
+    }
+
+    // Targeted extraction for Next.js RSC lines containing `"data":[` or `"config":{`
+    const keyRe = /"(?:data|config|ads|banners|slots|items)"\s*:\s*([\[{])/g;
+    for (const m of text.matchAll(keyRe)) {
+      const valIdx = (m.index ?? 0) + m[0].length - 1;
+      const parsed = extractBalancedJson(text, valIdx);
+      if (parsed) {
+        walkEmbeddedAdObject(
+          parsed,
+          {
+            baseUrl,
+            siteDomain,
+            brand: '',
+            slotKey: m[0].includes('ads') || m[0].includes('banner') ? 'banner' : '',
+            depth: 0,
+            inAdContext: /"ads"|"banners"|"slots"/i.test(m[0]),
+          },
+          pushCandidate,
+          reviveMap,
+          visited,
+          rscTextMap,
+          reviveScriptUrls
+        );
+      }
+    }
+
+    // Fallback catch for standalone revive tags embedded in raw inline scripts or RSC chunks
+    if (text.includes('data-revive-zoneid') || /ajs\.php|avw\.php/i.test(text)) {
+      collectReviveFromString(text, { slotKey: '', brand: '', alt: '', placement: 'unknown' }, reviveMap);
+    }
+  };
+
+  // Scan RSC chunks first after rscTextMap is fully populated so `$101` refs resolve regardless of chunk order
+  for (const chunk of rscChunks) {
+    scanJsonRoot(chunk);
+  }
+  for (const raw of rawInlineScripts) {
+    scanJsonRoot(raw);
+  }
 }
 
 function candidateScore(c: CandidateLink): number {

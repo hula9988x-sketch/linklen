@@ -41,13 +41,51 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  bulkCheckSites: (payload: {
+    urls?: string;
+    siteIds?: number[];
+    group_name?: string;
+    aiStrategy?: import('./types.ts').AiStrategy;
+  }) =>
+    requestJson<{
+      added: number;
+      skipped: number;
+      invalid: string[];
+      checkedCount: number;
+      activeCount: number;
+      errorCount: number;
+      blockedCount: number;
+      checked: Array<{
+        id: number;
+        domain: string;
+        url: string;
+        status: import('./types.ts').SiteStatus;
+        hasContent: boolean;
+        reason: string;
+        httpStatus: number | null;
+        hasScreenshot: boolean;
+        screenshotUrl: string | null;
+      }>;
+    }>('/api/sites/bulk-check', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   updateSite: (
     id: number,
-    payload: { url?: string; name?: string; group_name?: string; notes?: string }
+    payload: { url?: string; name?: string; group_name?: string; notes?: string; last_status?: string }
   ) =>
     requestJson<{ site: SiteRecord }>(`/api/sites/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }),
+  updateSiteStatus: (id: number, payload: { status: import('./types.ts').SiteStatus; reason?: string }) =>
+    requestJson<{ site: SiteRecord }>(`/api/sites/${id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  recaptureSiteScreenshot: (id: number) =>
+    requestJson<{ ok: boolean; site: SiteRecord; screenshotUrl: string }>(`/api/sites/${id}/screenshot`, {
+      method: 'POST',
     }),
   deleteSite: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/sites/${id}`, { method: 'DELETE' }),
@@ -74,6 +112,9 @@ export const api = {
       itemsCount: number;
       durationMs: number;
       note?: string;
+      popupsDismissed?: number;
+      keptAdPopups?: number;
+      jsGatesDetected?: string[];
     }>('/api/scan', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -100,6 +141,10 @@ export const api = {
       backlinksCount: number;
       itemsCount: number;
       durationMs: number;
+      note?: string;
+      popupsDismissed?: number;
+      keptAdPopups?: number;
+      jsGatesDetected?: string[];
     }>('/api/scan/html', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -132,6 +177,43 @@ export const api = {
 
   deleteLink: (id: number) =>
     requestJson<{ ok: boolean }>(`/api/links/${id}`, { method: 'DELETE' }),
+
+  traceLinkRedirects: (id: number) =>
+    requestJson<{
+      link: ExtractedLinkRecord;
+      trace: {
+        startUrl: string;
+        finalUrl: string;
+        finalDomain: string;
+        redirectCount: number;
+        hops: import('./types.ts').RedirectHop[];
+        internalCheckStatus: 'pending' | 'internal' | 'external';
+        error: string | null;
+        checkedAt: string;
+      };
+    }>(`/api/links/${id}/trace-redirects`, {
+      method: 'POST',
+    }),
+
+  traceLinksBatch: (payload: {
+    siteId?: number;
+    linkIds?: number[];
+    onlyUnchecked?: boolean;
+    limit?: number;
+  }) =>
+    requestJson<{
+      traced: number;
+      results: Array<{
+        id: number;
+        redirectCount: number;
+        finalUrl: string;
+        finalDomain: string;
+        error: string | null;
+      }>;
+    }>('/api/links/trace-redirects-batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   getScans: (siteId?: number) => {
     const qs = siteId ? `?site_id=${siteId}` : '';

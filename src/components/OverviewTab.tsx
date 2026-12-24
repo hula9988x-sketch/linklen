@@ -15,11 +15,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api } from '../api.ts';
+import type { ActiveScanJob, AiStrategy, OverviewResponse } from '../types.ts';
 import {
   AI_PROVIDER_LABELS,
   formatRelativeTime,
-  type OverviewResponse,
   SCAN_MODE_LABELS,
   SITE_STATUS_LABELS,
   safeHttpUrl,
@@ -28,40 +27,35 @@ import {
 interface OverviewTabProps {
   data: OverviewResponse | null;
   loading: boolean;
+  isAnyScanRunning: boolean;
+  activeScanJob: ActiveScanJob | null;
   onRefresh: () => Promise<void>;
   onNavigateTab: (tab: 'overview' | 'sites' | 'banners' | 'backlinks' | 'history', siteId?: number) => void;
   onOpenHtmlScan: () => void;
-  onScanComplete: (msg: string, siteId?: number) => void;
-  onError: (msg: string) => void;
+  onQuickScan: (payload: { url: string; mode?: 'auto' | 'direct_fetch' | 'url_context'; aiStrategy?: AiStrategy }) => Promise<void>;
 }
 
 export function OverviewTab({
   data,
   loading,
+  isAnyScanRunning,
+  activeScanJob,
   onRefresh,
   onNavigateTab,
   onOpenHtmlScan,
-  onScanComplete,
-  onError,
+  onQuickScan,
 }: OverviewTabProps) {
   const [quickUrl, setQuickUrl] = useState('');
-  const [scanningQuick, setScanningQuick] = useState(false);
 
   const handleQuickScan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!quickUrl.trim()) return;
-    setScanningQuick(true);
+    const target = quickUrl.trim();
+    if (!target || isAnyScanRunning) return;
     try {
-      const res = await api.scanUrl({ url: quickUrl.trim(), mode: 'auto' });
+      await onQuickScan({ url: target, mode: 'auto' });
       setQuickUrl('');
-      onScanComplete(
-        `Đã quét ${res.bannersCount} banner và ${res.backlinksCount} backlink/textlink`,
-        res.siteId
-      );
-    } catch (err) {
-      onError(err instanceof Error ? err.message : 'Không thể quét URL');
-    } finally {
-      setScanningQuick(false);
+    } catch {
+      // Error toast is already handled centrally in App.tsx
     }
   };
 
@@ -119,25 +113,28 @@ export function OverviewTab({
               value={quickUrl}
               onChange={(e) => setQuickUrl(e.target.value)}
               placeholder="Ví dụ: https://soikeox.com/ hoặc https://biaomtv.pro"
-              className="flex-1 px-3.5 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
-              disabled={scanningQuick}
+              className="flex-1 px-3.5 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600 disabled:opacity-60"
+              disabled={isAnyScanRunning}
             />
             <button
               type="submit"
-              disabled={scanningQuick || !quickUrl.trim()}
+              disabled={isAnyScanRunning || !quickUrl.trim()}
               className="flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              {scanningQuick ? (
+              {isAnyScanRunning ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Play className="w-3.5 h-3.5" />
               )}
-              {scanningQuick ? 'Đang quét AI...' : 'Quét ngay'}
+              {isAnyScanRunning
+                ? `Đang quét${activeScanJob ? ` (${Math.round(activeScanJob.percent)}%)` : '...'}`
+                : 'Quét ngay'}
             </button>
             <button
               type="button"
               onClick={onOpenHtmlScan}
-              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              disabled={isAnyScanRunning}
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               Dán mã HTML
             </button>
@@ -409,14 +406,16 @@ export function OverviewTab({
           <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Xoay vòng AI miễn phí &amp; Hạn mức
+                Xoay vòng AI miễn phí &amp; Hạn mức (Đa Model)
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Tự động chia tải và chuyển khóa khi gặp giới hạn token (429). Bổ sung khóa tại <span className="font-medium text-slate-700">Settings &gt; Secrets</span> (hỗ trợ nhiều khóa cách nhau bằng dấu phẩy).
+                Tự động xoay vòng nhiều model miễn phí trên mỗi khóa để tăng hạn mức RPM/TPM và bỏ qua model bị 429/404. Cấu hình qua <span className="font-medium text-slate-700">Settings &gt; Secrets</span>.
               </p>
             </div>
             <div className="text-xs text-slate-600 font-mono tabular-nums whitespace-nowrap shrink-0">
-              {data.aiPool.totalAvailableKeys}/{data.aiPool.totalConfiguredKeys} khóa sẵn sàng
+              {data.aiPool.totalAvailableKeys}/{data.aiPool.totalConfiguredKeys} khóa ·{' '}
+              {data.aiPool.totalAvailableSlots ?? data.aiPool.totalAvailableKeys}/
+              {data.aiPool.totalConfiguredSlots ?? data.aiPool.totalConfiguredKeys} slot model
             </div>
           </div>
 
@@ -425,9 +424,9 @@ export function OverviewTab({
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                   <th className="py-2.5 px-5">Nhà cung cấp</th>
-                  <th className="py-2.5 px-4">Mô hình mặc định</th>
+                  <th className="py-2.5 px-4">Chuỗi model xoay vòng</th>
                   <th className="py-2.5 px-4">Biến môi trường</th>
-                  <th className="py-2.5 px-4 text-right">Khóa sẵn sàng</th>
+                  <th className="py-2.5 px-4 text-right">Khóa / Slot</th>
                   <th className="py-2.5 px-4 text-right">Lượt gọi OK</th>
                   <th className="py-2.5 px-5 text-right">Token ước tính</th>
                 </tr>
@@ -435,18 +434,21 @@ export function OverviewTab({
               <tbody className="divide-y divide-slate-100 text-xs">
                 {data.aiPool.providers.map((p) => {
                   const stat = data.aiPool?.usage.find((u) => u.provider === p.provider);
+                  const modelList = p.models && p.models.length > 0 ? p.models : [p.model];
                   return (
                     <tr key={p.provider} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3 px-5 font-medium text-slate-900 whitespace-nowrap">
+                      <td className="py-3 px-5 font-medium text-slate-900 whitespace-nowrap align-top">
                         {p.label}
                       </td>
-                      <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">
-                        {p.model}
+                      <td className="py-3 px-4 font-mono text-[11px] text-slate-600 max-w-xs">
+                        <div className="leading-relaxed">
+                          {modelList.join(' → ')}
+                        </div>
                       </td>
-                      <td className="py-3 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                      <td className="py-3 px-4 font-mono text-[11px] text-slate-500 whitespace-nowrap align-top">
                         {p.envHint}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                      <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap align-top">
                         <span
                           className={
                             p.availableKeys > 0
@@ -456,13 +458,16 @@ export function OverviewTab({
                         >
                           {p.availableKeys}/{p.configuredKeys}
                         </span>
-                        {p.cooldownKeys > 0 && (
-                          <span className="text-amber-700 ml-1.5">
-                            ({p.cooldownKeys} tạm nghỉ)
-                          </span>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {p.availableSlots ?? p.availableKeys}/{p.configuredSlots ?? p.configuredKeys} slot
+                        </div>
+                        {(p.cooldownSlots ?? p.cooldownKeys) > 0 && (
+                          <div className="text-[11px] text-amber-700 mt-0.5">
+                            {p.cooldownSlots ?? p.cooldownKeys} tạm nghỉ
+                          </div>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap align-top">
                         {stat?.ok_calls ?? 0}
                         {(stat?.rate_limited_calls ?? 0) > 0 && (
                           <span className="text-amber-700 ml-1">
@@ -470,7 +475,7 @@ export function OverviewTab({
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                      <td className="py-3 px-5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap align-top">
                         {(stat?.total_tokens ?? 0).toLocaleString('vi-VN')}
                       </td>
                     </tr>

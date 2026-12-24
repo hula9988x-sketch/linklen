@@ -68,12 +68,38 @@ const VALID_LINK_TYPES = new Set<LinkType>(['dofollow', 'nofollow', 'sponsored',
 
 const COOLDOWN_RATE_LIMIT_MS = 65_000;
 const COOLDOWN_ERROR_MS = 20_000;
+const COOLDOWN_UNSUPPORTED_MODEL_MS = 15 * 60_000;
+const DISCOVERY_TTL_MS = 30 * 60_000;
 const BATCH_SIZE = 55;
 const REQUEST_TIMEOUT_MS = 25_000;
 
+const DEFAULT_GEMINI_MODELS = [
+  'gemini-helium',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+];
+
+const DEFAULT_GROQ_MODELS = [
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+];
+
+const DEFAULT_GROK_MODELS = [
+  'grok-3-mini',
+  'grok-3-mini-fast',
+  'grok-2-latest',
+];
+
+const NON_CHAT_MODEL_RE =
+  /(whisper|tts|audio|speech|orpheus|playai|guard|safeguard|embed|rerank|moderation|vision-only|image|video|flux|dall-e|distil|compound-beta|allam)/i;
+
+const discoveredModelsCache = new Map<AiProvider, { models: string[]; fetchedAt: number }>();
+
 let roundRobinCursor = 0;
 
-// In-memory health tracking per non-secret slot ID (survives across requests)
+// In-memory health tracking per non-secret slot ID ("provider-keyIdx:model")
 const slotHealth = new Map<
   string,
   { cooldownUntil: number; consecutiveErrors: number; lastError: string | null }
@@ -87,42 +113,164 @@ function splitKeys(raw: string | undefined): string[] {
     .filter((k) => k.length > 0 && !k.startsWith('MY_'));
 }
 
+function splitModels(rawList: string | undefined, single: string | undefined, defaults: string[]): string[] {
+  const fromList = (rawList || '')
+    .split(/[\n,;]+/)
+    .map((m) => m.trim())
+    .filter(Boolean);
+  if (fromList.length > 0) {
+    return Array.from(new Set(fromList));
+  }
+  const preferred = (single || '').trim();
+  if (preferred) {
+    return Array.from(new Set([preferred, ...defaults]));
+  }
+  return [...defaults];
+}
+
+function scoreDiscoveredModel(id: string): number {
+  const lower = id.toLowerCase();
+  if (/llama-3\.3-70b|qwen3-32b|gpt-oss-120b|grok-4|grok-3-mini(?!-fast)/.test(lower)) return 100;
+  if (/llama-4-maverick|llama-4-scout|gpt-oss-20b|kimi-k2|grok-3/.test(lower)) return 90;
+  if (/llama-3\.1-8b|qwen|deepseek|grok-2/.test(lower)) return 80;
+  if (/gemma|mistral|mixtral|llama/.test(lower)) return 70;
+  return 50;
+}
+
+async function discoverOpenAiCompatModels(provider: 'groq' | 'grok', apiKey: string): Promise<string[]> {
+  const cached = discoveredModelsCache.get(provider);
+  if (cached && Date.now() - cached.fetchedAt < DISCOVERY_TTL_MS && cached.models.length > 0) {
+    return cached.models;
+  }
+
+  const endpoint =
+    provider === 'groq'
+      ? 'https://api.groq.com/openai/v1/models'
+      : 'https://api.x.ai/v1/models';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) return cached?.models ?? [];
+    const json = (await res.json()) as {
+      data?: Array<{ id?: string; active?: boolean }>;
+    };
+    const ids = Array.from(
+      new Set(
+        (json.data || [])
+          .filter((m) => m && typeof m.id === 'string' && m.active !== false)
+          .map((m) => m.id!.trim())
+          .filter((id) => id.length > 0 && !NON_CHAT_MODEL_RE.test(id))
+      )
+    )
+      .sort((a, b) => scoreDiscoveredModel(b) - scoreDiscoveredModel(a))
+      .slice(0, 12);
+
+    if (ids.length > 0) {
+      discoveredModelsCache.set(provider, { models: ids, fetchedAt: Date.now() });
+      return ids;
+    }
+    return cached?.models ?? [];
+  } catch {
+    return cached?.models ?? [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function refreshDiscoveredModels(force = false): Promise<void> {
+  if (force) {
+    discoveredModelsCache.clear();
+  }
+  const tasks: Array<Promise<unknown>> = [];
+
+  if (!process.env.GROQ_MODELS?.trim()) {
+    const groqKeys = [...splitKeys(process.env.GROQ_API_KEY), ...splitKeys(process.env.GROQ_API_KEYS)];
+    if (groqKeys.length > 0) {
+      tasks.push(discoverOpenAiCompatModels('groq', groqKeys[0]));
+    }
+  }
+  if (!process.env.GROK_MODELS?.trim()) {
+    const grokKeys = [
+      ...splitKeys(process.env.GROK_API_KEY),
+      ...splitKeys(process.env.XAI_API_KEY),
+      ...splitKeys(process.env.GROK_API_KEYS),
+      ...splitKeys(process.env.XAI_API_KEYS),
+    ];
+    if (grokKeys.length > 0) {
+      tasks.push(discoverOpenAiCompatModels('grok', grokKeys[0]));
+    }
+  }
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+}
+
+function getConfiguredModels(): Record<AiProvider, string[]> {
+  const groqDiscovered = discoveredModelsCache.get('groq')?.models;
+  const grokDiscovered = discoveredModelsCache.get('grok')?.models;
+
+  const groqModels = process.env.GROQ_MODELS?.trim()
+    ? splitModels(process.env.GROQ_MODELS, process.env.GROQ_MODEL, DEFAULT_GROQ_MODELS)
+    : groqDiscovered && groqDiscovered.length > 0
+      ? process.env.GROQ_MODEL?.trim()
+        ? Array.from(new Set([process.env.GROQ_MODEL.trim(), ...groqDiscovered]))
+        : groqDiscovered
+      : splitModels(undefined, process.env.GROQ_MODEL, DEFAULT_GROQ_MODELS);
+
+  const grokModels = process.env.GROK_MODELS?.trim()
+    ? splitModels(process.env.GROK_MODELS, process.env.GROK_MODEL, DEFAULT_GROK_MODELS)
+    : grokDiscovered && grokDiscovered.length > 0
+      ? process.env.GROK_MODEL?.trim()
+        ? Array.from(new Set([process.env.GROK_MODEL.trim(), ...grokDiscovered]))
+        : grokDiscovered
+      : splitModels(undefined, process.env.GROK_MODEL, DEFAULT_GROK_MODELS);
+
+  return {
+    gemini: splitModels(process.env.GEMINI_MODELS, process.env.GEMINI_MODEL, DEFAULT_GEMINI_MODELS),
+    groq: groqModels,
+    grok: grokModels,
+  };
+}
+
 function buildKeyPool(): KeySlot[] {
   const slots: KeySlot[] = [];
+  const modelsByProvider = getConfiguredModels();
+
+  const pushProviderSlots = (provider: AiProvider, keys: string[]) => {
+    const models = modelsByProvider[provider];
+    // Order model-major across keys so consecutive requests spread across different models AND keys
+    models.forEach((model) => {
+      keys.forEach((apiKey, keyIdx) => {
+        const id = `${provider}-${keyIdx + 1}:${model}`;
+        const health = slotHealth.get(id);
+        slots.push({
+          id,
+          provider,
+          apiKey,
+          model,
+          cooldownUntil: health?.cooldownUntil ?? 0,
+          consecutiveErrors: health?.consecutiveErrors ?? 0,
+          lastError: health?.lastError ?? null,
+        });
+      });
+    });
+  };
 
   const geminiKeys = Array.from(
     new Set([...splitKeys(process.env.GEMINI_API_KEY), ...splitKeys(process.env.GEMINI_API_KEYS)])
   );
-  geminiKeys.forEach((apiKey, idx) => {
-    const id = `gemini-${idx + 1}`;
-    const health = slotHealth.get(id);
-    slots.push({
-      id,
-      provider: 'gemini',
-      apiKey,
-      model: process.env.GEMINI_MODEL?.trim() || 'gemini-helium',
-      cooldownUntil: health?.cooldownUntil ?? 0,
-      consecutiveErrors: health?.consecutiveErrors ?? 0,
-      lastError: health?.lastError ?? null,
-    });
-  });
+  pushProviderSlots('gemini', geminiKeys);
 
   const groqKeys = Array.from(
     new Set([...splitKeys(process.env.GROQ_API_KEY), ...splitKeys(process.env.GROQ_API_KEYS)])
   );
-  groqKeys.forEach((apiKey, idx) => {
-    const id = `groq-${idx + 1}`;
-    const health = slotHealth.get(id);
-    slots.push({
-      id,
-      provider: 'groq',
-      apiKey,
-      model: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
-      cooldownUntil: health?.cooldownUntil ?? 0,
-      consecutiveErrors: health?.consecutiveErrors ?? 0,
-      lastError: health?.lastError ?? null,
-    });
-  });
+  pushProviderSlots('groq', groqKeys);
 
   const grokKeys = Array.from(
     new Set([
@@ -132,19 +280,7 @@ function buildKeyPool(): KeySlot[] {
       ...splitKeys(process.env.XAI_API_KEYS),
     ])
   );
-  grokKeys.forEach((apiKey, idx) => {
-    const id = `grok-${idx + 1}`;
-    const health = slotHealth.get(id);
-    slots.push({
-      id,
-      provider: 'grok',
-      apiKey,
-      model: process.env.GROK_MODEL?.trim() || 'grok-3-mini',
-      cooldownUntil: health?.cooldownUntil ?? 0,
-      consecutiveErrors: health?.consecutiveErrors ?? 0,
-      lastError: health?.lastError ?? null,
-    });
-  });
+  pushProviderSlots('grok', grokKeys);
 
   return slots;
 }
@@ -152,6 +288,18 @@ function buildKeyPool(): KeySlot[] {
 export function getAiPoolStatus() {
   const now = Date.now();
   const slots = buildKeyPool();
+  const modelsByProvider = getConfiguredModels();
+
+  const keyCounts: Record<AiProvider, number> = {
+    gemini: new Set([...splitKeys(process.env.GEMINI_API_KEY), ...splitKeys(process.env.GEMINI_API_KEYS)]).size,
+    groq: new Set([...splitKeys(process.env.GROQ_API_KEY), ...splitKeys(process.env.GROQ_API_KEYS)]).size,
+    grok: new Set([
+      ...splitKeys(process.env.GROK_API_KEY),
+      ...splitKeys(process.env.XAI_API_KEY),
+      ...splitKeys(process.env.GROK_API_KEYS),
+      ...splitKeys(process.env.XAI_API_KEYS),
+    ]).size,
+  };
 
   const providers: Array<{
     provider: AiProvider;
@@ -159,48 +307,75 @@ export function getAiPoolStatus() {
     configuredKeys: number;
     availableKeys: number;
     cooldownKeys: number;
+    configuredSlots: number;
+    availableSlots: number;
+    cooldownSlots: number;
     model: string;
+    models: string[];
     envHint: string;
   }> = [
     {
       provider: 'gemini',
       label: 'Gemini',
-      configuredKeys: 0,
+      configuredKeys: keyCounts.gemini,
       availableKeys: 0,
       cooldownKeys: 0,
-      model: process.env.GEMINI_MODEL?.trim() || 'gemini-helium',
-      envHint: 'GEMINI_API_KEY / GEMINI_API_KEYS',
+      configuredSlots: 0,
+      availableSlots: 0,
+      cooldownSlots: 0,
+      model: modelsByProvider.gemini[0] || 'gemini-helium',
+      models: modelsByProvider.gemini,
+      envHint: 'GEMINI_API_KEY / GEMINI_MODELS',
     },
     {
       provider: 'groq',
       label: 'Groq (Free tốc độ cao)',
-      configuredKeys: 0,
+      configuredKeys: keyCounts.groq,
       availableKeys: 0,
       cooldownKeys: 0,
-      model: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
-      envHint: 'GROQ_API_KEY / GROQ_API_KEYS',
+      configuredSlots: 0,
+      availableSlots: 0,
+      cooldownSlots: 0,
+      model: modelsByProvider.groq[0] || 'llama-3.3-70b-versatile',
+      models: modelsByProvider.groq,
+      envHint: 'GROQ_API_KEY / GROQ_MODELS',
     },
     {
       provider: 'grok',
       label: 'xAI Grok',
-      configuredKeys: 0,
+      configuredKeys: keyCounts.grok,
       availableKeys: 0,
       cooldownKeys: 0,
-      model: process.env.GROK_MODEL?.trim() || 'grok-3-mini',
-      envHint: 'GROK_API_KEY / GROK_API_KEYS',
+      configuredSlots: 0,
+      availableSlots: 0,
+      cooldownSlots: 0,
+      model: modelsByProvider.grok[0] || 'grok-3-mini',
+      models: modelsByProvider.grok,
+      envHint: 'GROK_API_KEY / GROK_MODELS',
     },
   ];
 
   const byProv = new Map(providers.map((p) => [p.provider, p]));
+  const healthyKeyIds = new Map<AiProvider, Set<string>>([
+    ['gemini', new Set()],
+    ['groq', new Set()],
+    ['grok', new Set()],
+  ]);
   for (const s of slots) {
     const entry = byProv.get(s.provider);
     if (!entry) continue;
-    entry.configuredKeys++;
+    entry.configuredSlots++;
+    const keyPart = s.id.split(':')[0];
     if (s.cooldownUntil > now) {
-      entry.cooldownKeys++;
+      entry.cooldownSlots++;
     } else {
-      entry.availableKeys++;
+      entry.availableSlots++;
+      healthyKeyIds.get(s.provider)?.add(keyPart);
     }
+  }
+  for (const p of providers) {
+    p.availableKeys = healthyKeyIds.get(p.provider)?.size ?? 0;
+    p.cooldownKeys = Math.max(0, p.configuredKeys - p.availableKeys);
   }
 
   const usageRows = db
@@ -226,9 +401,14 @@ export function getAiPoolStatus() {
     avg_latency_ms: number;
   }>;
 
+  const totalConfiguredKeys = keyCounts.gemini + keyCounts.groq + keyCounts.grok;
+  const totalAvailableKeys = providers.reduce((sum, p) => sum + p.availableKeys, 0);
+
   return {
-    totalConfiguredKeys: slots.length,
-    totalAvailableKeys: slots.filter((s) => s.cooldownUntil <= now).length,
+    totalConfiguredKeys,
+    totalAvailableKeys,
+    totalConfiguredSlots: slots.length,
+    totalAvailableSlots: slots.filter((s) => s.cooldownUntil <= now).length,
     providers,
     usage: usageRows.map((u) => ({
       ...u,
@@ -301,10 +481,19 @@ function markSlotSuccess(slot: KeySlot) {
   slotHealth.set(slot.id, { cooldownUntil: 0, consecutiveErrors: 0, lastError: null });
 }
 
-function markSlotFailure(slot: KeySlot, isRateLimit: boolean, message: string) {
+function isUnsupportedModelError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /404|model_not_found|does not exist|not found|decommissioned|unsupported/i.test(msg);
+}
+
+function markSlotFailure(slot: KeySlot, isRateLimit: boolean, message: string, isUnsupported = false) {
   const prev = slotHealth.get(slot.id);
   const nextCount = (prev?.consecutiveErrors ?? 0) + 1;
-  const duration = isRateLimit ? COOLDOWN_RATE_LIMIT_MS : COOLDOWN_ERROR_MS;
+  const duration = isUnsupported
+    ? COOLDOWN_UNSUPPORTED_MODEL_MS
+    : isRateLimit
+      ? COOLDOWN_RATE_LIMIT_MS
+      : COOLDOWN_ERROR_MS;
   slotHealth.set(slot.id, {
     cooldownUntil: Date.now() + duration,
     consecutiveErrors: nextCount,
@@ -462,40 +651,55 @@ async function callOpenAiCompatSlot(
   endpoint: string,
   promptText: string
 ): Promise<{ text: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${slot.apiKey}`,
-      },
-      body: JSON.stringify({
+  const runRequest = async (useJsonMode: boolean) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const body: Record<string, unknown> = {
         model: slot.model,
         temperature: 0.1,
-        response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: SYSTEM_PROMPT },
           { role: 'user', content: promptText },
         ],
-      }),
-    });
+      };
+      if (useJsonMode) {
+        body.response_format = { type: 'json_object' };
+      }
 
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${slot.apiKey}`,
+        },
+        body: JSON.stringify(body),
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = data.choices?.[0]?.message?.content?.trim() || '{}';
+      return { text: extractJsonObject(content) };
+    } finally {
+      clearTimeout(timer);
     }
+  };
 
-    const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data.choices?.[0]?.message?.content?.trim() || '{}';
-    return { text: extractJsonObject(content) };
-  } finally {
-    clearTimeout(timer);
+  try {
+    return await runRequest(true);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/HTTP 400.*(response_format|json_validate_failed|json mode|structured)/i.test(msg)) {
+      return await runRequest(false);
+    }
+    throw err;
   }
 }
 
@@ -541,6 +745,7 @@ async function classifyBatchWithRotation(params: {
   attempts: number;
   tokens: number;
 }> {
+  await refreshDiscoveredModels();
   const allSlots = buildKeyPool();
   if (allSlots.length === 0) {
     throw new Error(
@@ -571,7 +776,8 @@ async function classifyBatchWithRotation(params: {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const rateLimited = isRateLimitError(err);
-      markSlotFailure(slot, rateLimited, msg);
+      const unsupported = isUnsupportedModelError(err);
+      markSlotFailure(slot, rateLimited, msg, unsupported);
       recordUsage({
         slot,
         status: rateLimited ? 'rate_limited' : 'error',
@@ -580,7 +786,11 @@ async function classifyBatchWithRotation(params: {
         latencyMs: Date.now() - started,
         errorSummary: msg,
       });
-      errors.push(`${slot.provider.toUpperCase()} (${rateLimited ? 'giới hạn token' : 'lỗi'})`);
+      errors.push(
+        `${slot.provider.toUpperCase()}:${slot.model} (${
+          unsupported ? 'model không hỗ trợ' : rateLimited ? 'giới hạn token' : 'lỗi'
+        })`
+      );
     }
   }
 
@@ -871,7 +1081,8 @@ Trả JSON: {"summary":"tóm tắt tiếng Việt","items":[{"category":"banner|
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       const rateLimited = isRateLimitError(err);
-      markSlotFailure(slot, rateLimited, msg);
+      const unsupported = isUnsupportedModelError(err);
+      markSlotFailure(slot, rateLimited, msg, unsupported);
       recordUsage({
         slot,
         status: rateLimited ? 'rate_limited' : 'error',
@@ -885,3 +1096,262 @@ Trả JSON: {"summary":"tóm tắt tiếng Việt","items":[{"category":"banner|
 
   throw lastErr instanceof Error ? lastErr : new Error('Tất cả khóa Gemini đều không khả dụng.');
 }
+
+export interface PopupCandidateSummary {
+  id: string;
+  tag: string;
+  idAttr: string;
+  classAttr: string;
+  role: string;
+  buttons: string[];
+  textSnippet: string;
+  externalLinks: number;
+  imageCount: number;
+  hasAdSignals: boolean;
+}
+
+export interface PopupDecision {
+  id: string;
+  action: 'dismiss' | 'keep_ad' | 'ignore';
+  label: string;
+  reason: string;
+}
+
+const POPUP_SYSTEM_PROMPT =
+  'Bạn là chuyên gia phân tích giao diện web để loại bỏ popup chắn màn hình lần đầu trước khi quét banner & quảng cáo. Với mỗi phần tử overlay/modal/popup ứng viên, hãy chọn đúng 1 hành động: "dismiss" (popup xác nhận tuổi 18+, cookie consent, điều khoản, thông báo chào mừng, yêu cầu đăng nhập/tải app chắn trang — KHÔNG phải banner QC nhà tài trợ), "keep_ad" (popup chứa banner/link quảng cáo nhà cái/nhãn hàng bên ngoài cần giữ lại để kiểm toán QC), hoặc "ignore" (không phải popup chắn màn hình, chỉ là thành phần trang bình thường). Trả JSON hợp lệ và ngắn gọn bằng tiếng Việt.';
+
+async function runCustomJsonPromptWithPool(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  strategy: AiStrategy;
+  timeoutMs?: number;
+}): Promise<{ text: string; slot: KeySlot; tokens: number }> {
+  await refreshDiscoveredModels();
+  const allSlots = buildKeyPool();
+  if (allSlots.length === 0) {
+    throw new Error('Không có khóa AI nào khả dụng.');
+  }
+
+  const ordered = orderSlotsForStrategy(allSlots, params.strategy);
+  const timeoutMs = params.timeoutMs ?? 15_000;
+  let lastErr: unknown = null;
+
+  for (const slot of ordered) {
+    const started = Date.now();
+    try {
+      let rawText = '{}';
+      if (slot.provider === 'gemini') {
+        const client = new GoogleGenAI({
+          apiKey: slot.apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const interaction = await client.interactions.create({
+          model: slot.model,
+          store: false,
+          system_instruction: params.systemPrompt,
+          input: [{ type: 'text', text: params.userPrompt }],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+          },
+        });
+        rawText = interaction.output_text?.trim() || '{}';
+      } else {
+        const endpoint =
+          slot.provider === 'groq'
+            ? 'https://api.groq.com/openai/v1/chat/completions'
+            : 'https://api.x.ai/v1/chat/completions';
+
+        const runReq = async (useJsonMode: boolean) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const body: Record<string, unknown> = {
+              model: slot.model,
+              temperature: 0.1,
+              messages: [
+                { role: 'system', content: params.systemPrompt },
+                { role: 'user', content: params.userPrompt },
+              ],
+            };
+            if (useJsonMode) {
+              body.response_format = { type: 'json_object' };
+            }
+            const res = await fetch(endpoint, {
+              method: 'POST',
+              signal: controller.signal,
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${slot.apiKey}`,
+              },
+              body: JSON.stringify(body),
+            });
+            if (!res.ok) {
+              const errBody = await res.text().catch(() => '');
+              throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+            }
+            const data = (await res.json()) as {
+              choices?: Array<{ message?: { content?: string } }>;
+            };
+            return extractJsonObject(data.choices?.[0]?.message?.content?.trim() || '{}');
+          } finally {
+            clearTimeout(timer);
+          }
+        };
+
+        try {
+          rawText = await runReq(true);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/HTTP 400.*(response_format|json_validate_failed|json mode|structured)/i.test(msg)) {
+            rawText = await runReq(false);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const tokens = estimateTokens(params.systemPrompt + params.userPrompt, rawText);
+      markSlotSuccess(slot);
+      recordUsage({
+        slot,
+        status: 'ok',
+        candidatesCount: 1,
+        estimatedTokens: tokens,
+        latencyMs: Date.now() - started,
+      });
+      return { text: extractJsonObject(rawText), slot, tokens };
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const rateLimited = isRateLimitError(err);
+      const unsupported = isUnsupportedModelError(err);
+      markSlotFailure(slot, rateLimited, msg, unsupported);
+      recordUsage({
+        slot,
+        status: rateLimited ? 'rate_limited' : 'error',
+        candidatesCount: 0,
+        estimatedTokens: 0,
+        latencyMs: Date.now() - started,
+        errorSummary: msg,
+      });
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('Tất cả slot AI đều thất bại khi phân tích popup.');
+}
+
+export async function detectPopupsWithAiPool(params: {
+  sourceUrl: string;
+  candidates: PopupCandidateSummary[];
+  strategy: AiStrategy;
+}): Promise<{ decisions: PopupDecision[]; providerUsed: AiProvider; modelUsed: string }> {
+  const userPrompt = `Trang: ${params.sourceUrl}
+Phân loại các phần tử có thể là popup/modal/overlay đầu trang sau:
+${JSON.stringify(params.candidates)}
+
+Trả về JSON đúng định dạng:
+{"decisions":[{"id":"p1","action":"dismiss|keep_ad|ignore","label":"tên ngắn popup (ví dụ: Popup 18+)","reason":"lý do ngắn"}]}`;
+
+  const result = await runCustomJsonPromptWithPool({
+    systemPrompt: POPUP_SYSTEM_PROMPT,
+    userPrompt,
+    strategy: params.strategy,
+    timeoutMs: 12_000,
+  });
+
+  const parsed = JSON.parse(result.text) as { decisions?: Array<Record<string, unknown>> };
+  const validActions = new Set(['dismiss', 'keep_ad', 'ignore']);
+  const decisions: PopupDecision[] = (parsed.decisions || []).map((row) => {
+    const rawAction = String(row.action || 'ignore');
+    return {
+      id: String(row.id || ''),
+      action: validActions.has(rawAction) ? (rawAction as PopupDecision['action']) : 'ignore',
+      label: String(row.label || 'Popup đầu trang').trim().slice(0, 60),
+      reason: String(row.reason || '').trim().slice(0, 140),
+    };
+  });
+
+  return {
+    decisions,
+    providerUsed: result.slot.provider,
+    modelUsed: result.slot.model,
+  };
+}
+
+export interface SiteContentCheckResult {
+  ok: boolean;
+  hasContent: boolean;
+  reason: string;
+  usedAi: boolean;
+  providerUsed?: AiProvider;
+  modelUsed?: string;
+}
+
+const CONTENT_CHECK_SYSTEM_PROMPT =
+  'Bạn là chuyên gia kiểm duyệt website SEO/Pub. Dựa trên dữ liệu thô lấy được từ trang web (URL, mã HTTP, tiêu đề, độ dài văn bản, số liên kết, số ảnh, cờ SPA/SSR và đoạn trích nội dung), hãy tự phân tích và quyết định trang web này có đang hoạt động với nội dung thực sự để quét quảng cáo/backlink hay không (has_content: true hoặc false). Trả về JSON hợp lệ với lý do ngắn gọn, rõ ràng bằng tiếng Việt.';
+
+export async function checkSiteContentWithAiPool(params: {
+  url: string;
+  httpStatus: number;
+  pageTitle: string;
+  textSnippet: string;
+  textLength: number;
+  linksCount: number;
+  imagesCount: number;
+  hasNextOrSpaData?: boolean;
+  strategy: AiStrategy;
+}): Promise<SiteContentCheckResult> {
+  const payload = {
+    url: params.url,
+    http_status: params.httpStatus,
+    title: params.pageTitle.slice(0, 120),
+    text_length: params.textLength,
+    links_count: params.linksCount,
+    images_count: params.imagesCount,
+    spa_data: Boolean(params.hasNextOrSpaData),
+    snippet: params.textSnippet.slice(0, 900),
+  };
+
+  try {
+    const res = await runCustomJsonPromptWithPool({
+      systemPrompt: CONTENT_CHECK_SYSTEM_PROMPT,
+      userPrompt: `Tự phân tích và quyết định cho trang web sau:\n${JSON.stringify(payload)}\n\nTrả JSON: {"has_content":true,"reason":"lý do ngắn gọn tiếng Việt"}`,
+      strategy: params.strategy,
+      timeoutMs: 12_000,
+    });
+    const parsed = JSON.parse(res.text) as { has_content?: unknown; reason?: unknown };
+    if (typeof parsed.has_content !== 'boolean') {
+      return {
+        ok: false,
+        hasContent: false,
+        reason: 'AI trả về kết quả không hợp lệ, chưa thể đánh giá trang.',
+        usedAi: true,
+        providerUsed: res.slot.provider,
+        modelUsed: res.slot.model,
+      };
+    }
+    const reasonText = String(parsed.reason || '').trim().slice(0, 220);
+    return {
+      ok: true,
+      hasContent: parsed.has_content,
+      reason:
+        reasonText ||
+        (parsed.has_content
+          ? 'AI đánh giá trang có nội dung hoạt động.'
+          : 'AI đánh giá trang không có nội dung hợp lệ để quét.'),
+      usedAi: true,
+      providerUsed: res.slot.provider,
+      modelUsed: res.slot.model,
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'lỗi không xác định';
+    return {
+      ok: false,
+      hasContent: false,
+      reason: `Không thể gọi AI kiểm tra trang: ${detail.slice(0, 160)}`,
+      usedAi: false,
+    };
+  }
+}
+

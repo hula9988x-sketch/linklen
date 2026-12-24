@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import * as cheerio from 'cheerio';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -6,8 +7,10 @@ import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import {
   analyzeWithUrlContextFallback,
+  checkSiteContentWithAiPool,
   classifyCandidatesWithAiPool,
   getAiPoolStatus,
+  refreshDiscoveredModels,
   type AiProvider,
   type AiStrategy,
   type ClassifiedLink,
@@ -19,7 +22,10 @@ import {
   type SiteStatus,
 } from './server/db.ts';
 import { extractCandidatesFromHtml, mergeCandidates } from './server/extractor.ts';
+import { dismissFirstVisitPopups } from './server/popup.ts';
+import { traceRedirects } from './server/redirect.ts';
 import { resolveReviveZones } from './server/revive.ts';
+import { captureSiteScreenshot, resolveSafeScreenshotPath } from './server/screenshot.ts';
 import { assertSafePublicUrl, fetchPublicHtml } from './server/ssrf.ts';
 
 const app = express();
@@ -51,6 +57,29 @@ const SiteUpdateSchema = z.object({
   name: z.string().min(1).max(120).optional(),
   group_name: z.string().max(80).optional(),
   notes: z.string().max(500).optional(),
+  last_status: z.enum(['pending', 'ok', 'blocked', 'error', 'inactive']).optional(),
+});
+
+const SiteStatusSchema = z.object({
+  status: z.enum(['pending', 'ok', 'blocked', 'error', 'inactive']),
+  reason: z.string().max(300).optional(),
+});
+
+const SiteBulkCheckSchema = z.object({
+  urls: z.string().max(20000).optional(),
+  siteIds: z.array(z.number().int().positive()).max(50).optional(),
+  group_name: z.string().max(80).optional(),
+  aiStrategy: z
+    .enum(['auto', 'gemini_first', 'groq_first', 'grok_first'])
+    .optional()
+    .default('auto'),
+});
+
+const TraceBatchSchema = z.object({
+  siteId: z.number().int().positive().optional(),
+  linkIds: z.array(z.number().int().positive()).max(40).optional(),
+  onlyUnchecked: z.boolean().optional().default(true),
+  limit: z.number().int().min(1).max(40).optional().default(20),
 });
 
 const ScanRequestSchema = z.object({
@@ -288,7 +317,7 @@ function persistScanFailure(payload: {
 }
 
 // 1. Overview KPI & Analytics
-app.get('/api/overview', (_req, res) => {
+app.get('/api/overview', async (_req, res) => {
   try {
     const kpi = db
       .prepare(
@@ -362,6 +391,7 @@ app.get('/api/overview', (_req, res) => {
       )
       .all();
 
+    await refreshDiscoveredModels();
     const aiPool = getAiPoolStatus();
     res.json({ kpi, bySite, topTargets, topBrands, recentScans, aiPool });
   } catch (err) {
@@ -371,8 +401,9 @@ app.get('/api/overview', (_req, res) => {
 });
 
 // 1b. Non-secret AI provider pool & rotation status
-app.get('/api/ai/status', (_req, res) => {
+app.get('/api/ai/status', async (req, res) => {
   try {
+    await refreshDiscoveredModels(req.query.refresh === '1');
     res.json(getAiPoolStatus());
   } catch (err) {
     console.error('AI status error:', err);
@@ -501,13 +532,14 @@ app.put('/api/sites/:id', (req, res) => {
       nextDomain = normalized.domain;
     }
     db.prepare(
-      `UPDATE sites SET domain = ?, url = ?, name = ?, group_name = ?, notes = ? WHERE id = ?`
+      `UPDATE sites SET domain = ?, url = ?, name = ?, group_name = ?, notes = ?, last_status = ? WHERE id = ?`
     ).run(
       nextDomain,
       nextUrl,
       parsed.data.name ?? existing.name,
       parsed.data.group_name ?? existing.group_name,
       parsed.data.notes ?? existing.notes,
+      parsed.data.last_status ?? existing.last_status,
       id
     );
     const updated = db.prepare('SELECT * FROM sites WHERE id = ?').get(id);
@@ -517,14 +549,287 @@ app.put('/api/sites/:id', (req, res) => {
   }
 });
 
+// 2b. Inline site status toggle
+app.patch('/api/sites/:id/status', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID website không hợp lệ' });
+  }
+  const parsed = SiteStatusSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Trạng thái không hợp lệ' });
+  }
+  const existing = db.prepare('SELECT * FROM sites WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy website' });
+  }
+  const nextStatus = parsed.data.status;
+  const nextReason =
+    nextStatus === 'inactive'
+      ? parsed.data.reason ?? (existing.inactive_reason ? String(existing.inactive_reason) : 'Đánh dấu thủ công là Inactive')
+      : null;
+  db.prepare('UPDATE sites SET last_status = ?, inactive_reason = ? WHERE id = ?').run(
+    nextStatus,
+    nextReason,
+    id
+  );
+  const updated = db.prepare('SELECT * FROM sites WHERE id = ?').get(id);
+  return res.json({ site: updated });
+});
+
+// 2c. Serve & recapture site screenshots securely
+app.get('/api/sites/:id/screenshot', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID website không hợp lệ' });
+  }
+  const row = db.prepare('SELECT screenshot_path FROM sites WHERE id = ?').get(id) as
+    | { screenshot_path: string | null }
+    | undefined;
+  if (!row || !row.screenshot_path) {
+    return res.status(404).json({ error: 'Chưa có ảnh chụp cho website này' });
+  }
+  const safePath = resolveSafeScreenshotPath(row.screenshot_path);
+  if (!safePath || !fs.existsSync(safePath)) {
+    return res.status(404).json({ error: 'Không tìm thấy tệp ảnh chụp' });
+  }
+  res.setHeader('Content-Type', 'image/jpeg');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.sendFile(safePath);
+});
+
+app.post('/api/sites/:id/screenshot', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID website không hợp lệ' });
+  }
+  const row = db.prepare('SELECT * FROM sites WHERE id = ?').get(id) as
+    | { id: number; url: string; domain: string }
+    | undefined;
+  if (!row) {
+    return res.status(404).json({ error: 'Không tìm thấy website' });
+  }
+  const cap = await captureSiteScreenshot({ siteId: row.id, url: row.url });
+  if (!cap.ok || !cap.filename) {
+    return res.status(502).json({ error: cap.error || 'Chụp hình thất bại' });
+  }
+  const now = new Date().toISOString();
+  db.prepare('UPDATE sites SET screenshot_path = ?, screenshot_updated_at = ? WHERE id = ?').run(
+    cap.filename,
+    now,
+    row.id
+  );
+  const updated = db.prepare('SELECT * FROM sites WHERE id = ?').get(row.id);
+  return res.json({ ok: true, site: updated, screenshotUrl: `/api/sites/${row.id}/screenshot?t=${Date.now()}` });
+});
+
+// 2d. Bulk import + AI content presence check + automatic screenshot on inactive pages
+app.post('/api/sites/bulk-check', async (req, res) => {
+  const parsed = SiteBulkCheckSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Dữ liệu kiểm tra hàng loạt không hợp lệ' });
+  }
+
+  let added = 0;
+  let skipped = 0;
+  const invalid: string[] = [];
+  const targetSiteIds: number[] = [];
+
+  if (parsed.data.urls && parsed.data.urls.trim()) {
+    const tokens = parsed.data.urls
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 50);
+
+    const now = new Date().toISOString();
+    const groupName = (parsed.data.group_name || '').trim() || 'SEO/Pub';
+    const insertStmt = db.prepare(
+      `INSERT OR IGNORE INTO sites (domain, url, name, group_name, notes, last_status, created_at)
+       VALUES (?, ?, ?, ?, '', 'pending', ?)`
+    );
+    const getByDomain = db.prepare('SELECT id FROM sites WHERE domain = ?');
+
+    const runBulk = db.transaction(() => {
+      for (const raw of tokens) {
+        try {
+          const { url, domain } = normalizeDomain(raw);
+          const info = insertStmt.run(domain, url, domain, groupName, now);
+          if (info.changes > 0) {
+            added++;
+            targetSiteIds.push(Number(info.lastInsertRowid));
+          } else {
+            skipped++;
+            const existing = getByDomain.get(domain) as { id: number } | undefined;
+            if (existing) targetSiteIds.push(existing.id);
+          }
+        } catch {
+          invalid.push(raw);
+        }
+      }
+    });
+    runBulk();
+  }
+
+  if (parsed.data.siteIds && parsed.data.siteIds.length > 0) {
+    for (const id of parsed.data.siteIds) {
+      if (!targetSiteIds.includes(id)) targetSiteIds.push(id);
+    }
+  }
+
+  const uniqueIds = Array.from(new Set(targetSiteIds)).slice(0, 30);
+  const strategy = parsed.data.aiStrategy as AiStrategy;
+
+  const inspectOneSite = async (siteId: number) => {
+    const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(siteId) as
+      | { id: number; domain: string; url: string; last_status: SiteStatus }
+      | undefined;
+    if (!site) return null;
+
+    let fetched;
+    try {
+      fetched = await fetchPublicHtml(site.url);
+    } catch (err) {
+      const reason = `Không thể truy cập: ${err instanceof Error ? err.message : 'lỗi kết nối'}`;
+      db.prepare(
+        `UPDATE sites SET last_status = 'error', inactive_reason = NULL, last_http_status = NULL, last_error = ? WHERE id = ?`
+      ).run(reason.slice(0, 260), site.id);
+      return {
+        id: site.id,
+        domain: site.domain,
+        url: site.url,
+        status: 'error' as SiteStatus,
+        hasContent: false,
+        reason,
+        httpStatus: null,
+        hasScreenshot: false,
+        screenshotUrl: null,
+      };
+    }
+
+    if (fetched.blockedByChallenge) {
+      const msg = `Phát hiện tường lửa / Cloudflare (HTTP ${fetched.httpStatus}).`;
+      db.prepare(
+        `UPDATE sites SET last_status = 'blocked', last_http_status = ?, last_error = ?, inactive_reason = NULL WHERE id = ?`
+      ).run(fetched.httpStatus, msg, site.id);
+      return {
+        id: site.id,
+        domain: site.domain,
+        url: site.url,
+        status: 'blocked' as SiteStatus,
+        hasContent: true,
+        reason: msg,
+        httpStatus: fetched.httpStatus,
+        hasScreenshot: false,
+        screenshotUrl: null,
+      };
+    }
+
+    const $ = cheerio.load(fetched.html);
+    const pageTitle = $('title').first().text().replace(/\s+/g, ' ').trim();
+    const linksCount = $('a[href]').length;
+    const imagesCount = $('img').length;
+    const hasNextOrSpaData = /__next_f|__NEXT_DATA__|id="root"|id="app"/i.test(fetched.html);
+    $('script, style, noscript, svg').remove();
+    const bodyText = $('body').text().replace(/\s+/g, ' ').trim();
+
+    const aiCheck = await checkSiteContentWithAiPool({
+      url: fetched.finalUrl,
+      httpStatus: fetched.httpStatus,
+      pageTitle,
+      textSnippet: bodyText.slice(0, 900),
+      textLength: bodyText.length,
+      linksCount,
+      imagesCount,
+      hasNextOrSpaData,
+      strategy,
+    });
+
+    if (!aiCheck.ok || !aiCheck.hasContent) {
+      db.prepare(
+        `UPDATE sites SET last_status = 'error', last_http_status = ?, last_error = ?, inactive_reason = NULL WHERE id = ?`
+      ).run(fetched.httpStatus, aiCheck.reason.slice(0, 260), site.id);
+      return {
+        id: site.id,
+        domain: site.domain,
+        url: site.url,
+        status: 'error' as SiteStatus,
+        hasContent: false,
+        reason: aiCheck.reason,
+        httpStatus: fetched.httpStatus,
+        hasScreenshot: false,
+        screenshotUrl: null,
+      };
+    }
+
+    // Site has real content -> preserve 'ok' if previously scanned, else set 'pending' ready to scan
+    const nextStatus: SiteStatus = site.last_status === 'ok' ? 'ok' : 'pending';
+    db.prepare(
+      `UPDATE sites SET last_status = ?, last_http_status = ?, inactive_reason = NULL, last_error = NULL WHERE id = ?`
+    ).run(nextStatus, fetched.httpStatus, site.id);
+
+    return {
+      id: site.id,
+      domain: site.domain,
+      url: site.url,
+      status: nextStatus,
+      hasContent: true,
+      reason: aiCheck.reason,
+      httpStatus: fetched.httpStatus,
+      hasScreenshot: false,
+      screenshotUrl: null,
+    };
+  };
+
+  // Run bounded concurrency of 3 so we finish quickly without overwhelming CPU/free AI quotas
+  const checked: Array<NonNullable<Awaited<ReturnType<typeof inspectOneSite>>>> = [];
+  let cursor = 0;
+  const workerCount = Math.min(3, uniqueIds.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < uniqueIds.length) {
+      const id = uniqueIds[cursor++];
+      const item = await inspectOneSite(id);
+      if (item) checked.push(item);
+    }
+  });
+  await Promise.all(workers);
+
+  const errorCount = checked.filter((c) => c.status === 'error').length;
+  const blockedCount = checked.filter((c) => c.status === 'blocked').length;
+  const activeCount = checked.filter((c) => c.hasContent && c.status !== 'blocked').length;
+
+  return res.json({
+    added,
+    skipped,
+    invalid,
+    checkedCount: checked.length,
+    activeCount,
+    errorCount,
+    blockedCount,
+    checked,
+  });
+});
+
 app.delete('/api/sites/:id', (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'ID không hợp lệ' });
   }
+  const existing = db.prepare('SELECT screenshot_path FROM sites WHERE id = ?').get(id) as
+    | { screenshot_path: string | null }
+    | undefined;
   const info = db.prepare('DELETE FROM sites WHERE id = ?').run(id);
   if (info.changes === 0) {
     return res.status(404).json({ error: 'Không tìm thấy website' });
+  }
+  if (existing?.screenshot_path) {
+    const safePath = resolveSafeScreenshotPath(existing.screenshot_path);
+    if (safePath && fs.existsSync(safePath)) {
+      fs.unlink(safePath, () => {});
+    }
   }
   res.json({ ok: true });
 });
@@ -693,7 +998,13 @@ app.post('/api/scan', async (req, res) => {
       return res.status(422).json({ ok: false, status: 'error', siteId, error: errMsg });
     }
 
-    const extracted = extractCandidatesFromHtml(fetched.html, fetched.finalUrl);
+    const popupCleanup = await dismissFirstVisitPopups({
+      html: fetched.html,
+      pageUrl: fetched.finalUrl,
+      aiStrategy: parsed.data.aiStrategy as AiStrategy,
+    });
+
+    const extracted = extractCandidatesFromHtml(popupCleanup.cleanedHtml, fetched.finalUrl);
     let finalCandidates = extracted.candidates;
     if (extracted.reviveZones.length > 0) {
       const reviveCandidates = await resolveReviveZones({
@@ -714,6 +1025,10 @@ app.post('/api/scan', async (req, res) => {
       strategy: parsed.data.aiStrategy as AiStrategy,
     });
 
+    const fullSummary = popupCleanup.popupNote
+      ? `${popupCleanup.popupNote} ${aiResult.summary}`
+      : aiResult.summary;
+
     const saved = persistScanSuccess({
       siteId,
       scanMode: 'direct_fetch',
@@ -721,7 +1036,7 @@ app.post('/api/scan', async (req, res) => {
       httpStatus: fetched.httpStatus,
       pageTitle: extracted.pageTitle,
       totalCandidates: finalCandidates.length,
-      summary: aiResult.summary,
+      summary: fullSummary,
       durationMs: Date.now() - startedAt,
       aiProvider: aiResult.providerUsed,
       aiModel: aiResult.modelUsed,
@@ -738,7 +1053,11 @@ app.post('/api/scan', async (req, res) => {
       httpStatus: fetched.httpStatus,
       pageTitle: extracted.pageTitle,
       totalCandidates: finalCandidates.length,
-      summary: aiResult.summary,
+      summary: fullSummary,
+      popupsDismissed: popupCleanup.dismissedCount,
+      keptAdPopups: popupCleanup.keptAdPopups,
+      jsGatesDetected: popupCleanup.jsGatesDetected,
+      note: popupCleanup.popupNote || undefined,
       ...saved,
       itemsCount: aiResult.items.length,
       durationMs: Date.now() - startedAt,
@@ -793,13 +1112,23 @@ app.post('/api/scan/html', async (req, res) => {
 
   const siteId = Number(site.id);
   try {
-    const extracted = extractCandidatesFromHtml(parsed.data.html, normalizedUrl);
+    const popupCleanup = await dismissFirstVisitPopups({
+      html: parsed.data.html,
+      pageUrl: normalizedUrl,
+      aiStrategy: parsed.data.aiStrategy as AiStrategy,
+    });
+
+    const extracted = extractCandidatesFromHtml(popupCleanup.cleanedHtml, normalizedUrl);
     const aiResult = await classifyCandidatesWithAiPool({
       sourceUrl: normalizedUrl,
       pageTitle: extracted.pageTitle,
       candidates: extracted.candidates,
       strategy: parsed.data.aiStrategy as AiStrategy,
     });
+
+    const fullSummary = popupCleanup.popupNote
+      ? `${popupCleanup.popupNote} ${aiResult.summary}`
+      : aiResult.summary;
 
     const saved = persistScanSuccess({
       siteId,
@@ -808,7 +1137,7 @@ app.post('/api/scan/html', async (req, res) => {
       httpStatus: 200,
       pageTitle: extracted.pageTitle,
       totalCandidates: extracted.candidates.length,
-      summary: aiResult.summary,
+      summary: fullSummary,
       durationMs: Date.now() - startedAt,
       aiProvider: aiResult.providerUsed,
       aiModel: aiResult.modelUsed,
@@ -824,7 +1153,11 @@ app.post('/api/scan/html', async (req, res) => {
       estimatedTokens: aiResult.estimatedTokens,
       pageTitle: extracted.pageTitle,
       totalCandidates: extracted.candidates.length,
-      summary: aiResult.summary,
+      summary: fullSummary,
+      popupsDismissed: popupCleanup.dismissedCount,
+      keptAdPopups: popupCleanup.keptAdPopups,
+      jsGatesDetected: popupCleanup.jsGatesDetected,
+      note: popupCleanup.popupNote || undefined,
       ...saved,
       itemsCount: aiResult.items.length,
       durationMs: Date.now() - startedAt,
@@ -976,6 +1309,133 @@ app.delete('/api/links/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+// 5b. Target link redirect chain tracer (single & batch)
+app.post('/api/links/:id/trace-redirects', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID liên kết không hợp lệ' });
+  }
+  const existing = db.prepare('SELECT * FROM extracted_links WHERE id = ?').get(id) as
+    | { id: number; target_url: string }
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy liên kết' });
+  }
+  try {
+    const trace = await traceRedirects(existing.target_url);
+    db.prepare(
+      `UPDATE extracted_links
+       SET redirect_count = ?, final_url = ?, final_domain = ?,
+           redirect_chain_json = ?, internal_check_status = ?, redirect_checked_at = ?
+       WHERE id = ?`
+    ).run(
+      trace.redirectCount,
+      trace.finalUrl,
+      trace.finalDomain,
+      JSON.stringify(trace.hops),
+      trace.internalCheckStatus,
+      trace.checkedAt,
+      existing.id
+    );
+    const updated = db
+      .prepare(
+        `SELECT l.*, s.domain AS site_domain, s.name AS site_name
+         FROM extracted_links l JOIN sites s ON s.id = l.site_id
+         WHERE l.id = ?`
+      )
+      .get(existing.id);
+    return res.json({ link: updated, trace });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Không thể kiểm tra chuỗi redirect',
+    });
+  }
+});
+
+app.post('/api/links/trace-redirects-batch', async (req, res) => {
+  const parsed = TraceBatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Yêu cầu kiểm tra redirect không hợp lệ' });
+  }
+
+  let rows: Array<{ id: number; target_url: string }> = [];
+  if (parsed.data.linkIds && parsed.data.linkIds.length > 0) {
+    const placeholders = parsed.data.linkIds.map(() => '?').join(',');
+    rows = db
+      .prepare(`SELECT id, target_url FROM extracted_links WHERE id IN (${placeholders})`)
+      .all(...parsed.data.linkIds) as typeof rows;
+  } else {
+    const where = ['is_latest = 1'];
+    const args: unknown[] = [];
+    if (parsed.data.siteId) {
+      where.push('site_id = ?');
+      args.push(parsed.data.siteId);
+    }
+    if (parsed.data.onlyUnchecked) {
+      where.push('redirect_checked_at IS NULL');
+    }
+    rows = db
+      .prepare(
+        `SELECT id, target_url FROM extracted_links WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`
+      )
+      .all(...args, parsed.data.limit) as typeof rows;
+  }
+
+  const updateStmt = db.prepare(
+    `UPDATE extracted_links
+     SET redirect_count = ?, final_url = ?, final_domain = ?,
+         redirect_chain_json = ?, internal_check_status = ?, redirect_checked_at = ?
+     WHERE id = ?`
+  );
+
+  const results: Array<{
+    id: number;
+    redirectCount: number;
+    finalUrl: string;
+    finalDomain: string;
+    error: string | null;
+  }> = [];
+
+  let cursor = 0;
+  const workerCount = Math.min(3, rows.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < rows.length) {
+        const row = rows[cursor++];
+        try {
+          const trace = await traceRedirects(row.target_url);
+          updateStmt.run(
+            trace.redirectCount,
+            trace.finalUrl,
+            trace.finalDomain,
+            JSON.stringify(trace.hops),
+            trace.internalCheckStatus,
+            trace.checkedAt,
+            row.id
+          );
+          results.push({
+            id: row.id,
+            redirectCount: trace.redirectCount,
+            finalUrl: trace.finalUrl,
+            finalDomain: trace.finalDomain,
+            error: trace.error,
+          });
+        } catch (err) {
+          results.push({
+            id: row.id,
+            redirectCount: 0,
+            finalUrl: row.target_url,
+            finalDomain: '',
+            error: err instanceof Error ? err.message : 'Lỗi kết nối',
+          });
+        }
+      }
+    })
+  );
+
+  return res.json({ traced: results.length, results });
+});
+
 // 6. Scans History & Diff
 app.get('/api/scans', (req, res) => {
   try {
@@ -1095,6 +1555,7 @@ app.get('/api/export/csv', (req, res) => {
     const rows = db
       .prepare(
         `SELECT s.domain AS site_domain, l.category, l.brand_name, l.target_url, l.target_domain,
+                l.redirect_count, l.final_url, l.final_domain, l.internal_check_status,
                 l.anchor_text, l.image_url, l.image_size, l.link_type, l.rel_attr,
                 l.placement, l.user_status, l.ai_note, l.user_note, l.created_at
          FROM extracted_links l
@@ -1110,6 +1571,10 @@ app.get('/api/export/csv', (req, res) => {
       'Thương hiệu / Advertiser',
       'Link đích',
       'Domain đích',
+      'Số lần redirect',
+      'Link cuối cùng',
+      'Domain cuối cùng',
+      'Trạng thái domain nội bộ',
       'Anchor text',
       'URL ảnh banner',
       'Kích thước',
@@ -1131,6 +1596,10 @@ app.get('/api/export/csv', (req, res) => {
           r.brand_name,
           r.target_url,
           r.target_domain,
+          r.redirect_count ?? '',
+          r.final_url || '',
+          r.final_domain || '',
+          r.internal_check_status || 'pending',
           r.anchor_text,
           r.image_url || '',
           r.image_size || '',
