@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api } from '../api.ts';
+import { api, withBase } from '../api.ts';
 import {
   safeHttpUrl,
   SITE_STATUS_LABELS,
@@ -218,7 +218,7 @@ export function InactiveReviewModal({
           {hasScreenshot ? (
             <img
               key={`${current.id}-${imgKey}`}
-              src={`/api/sites/${current.id}/screenshot?t=${imgKey}`}
+              src={withBase(`/api/sites/${current.id}/screenshot?t=${imgKey}`)}
               alt={`Ảnh chụp màn hình ${current.domain}`}
               onError={() => setImgError(true)}
               className="max-w-full max-h-[56vh] rounded-lg border border-slate-300 shadow-sm bg-white object-contain"

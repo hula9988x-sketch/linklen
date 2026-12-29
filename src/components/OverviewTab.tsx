@@ -4,8 +4,9 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  Search,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -15,10 +16,11 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import type { ActiveScanJob, AiStrategy, OverviewResponse } from '../types.ts';
+import type { ActiveScanJob, AiStrategy, OverviewResponse, SiteRecord } from '../types.ts';
 import {
   AI_PROVIDER_LABELS,
   formatRelativeTime,
+  QC_STATUS_LABELS,
   SCAN_MODE_LABELS,
   SITE_STATUS_LABELS,
   safeHttpUrl,
@@ -26,6 +28,7 @@ import {
 
 interface OverviewTabProps {
   data: OverviewResponse | null;
+  sites: SiteRecord[];
   loading: boolean;
   isAnyScanRunning: boolean;
   activeScanJob: ActiveScanJob | null;
@@ -33,10 +36,12 @@ interface OverviewTabProps {
   onNavigateTab: (tab: 'overview' | 'sites' | 'banners' | 'backlinks' | 'history', siteId?: number) => void;
   onOpenHtmlScan: () => void;
   onQuickScan: (payload: { url: string; mode?: 'auto' | 'direct_fetch' | 'url_context'; aiStrategy?: AiStrategy }) => Promise<void>;
+  onScanSites: (list: SiteRecord[]) => Promise<void>;
 }
 
 export function OverviewTab({
   data,
+  sites,
   loading,
   isAnyScanRunning,
   activeScanJob,
@@ -44,8 +49,62 @@ export function OverviewTab({
   onNavigateTab,
   onOpenHtmlScan,
   onQuickScan,
+  onScanSites,
 }: OverviewTabProps) {
   const [quickUrl, setQuickUrl] = useState('');
+  const [pickSearch, setPickSearch] = useState('');
+  const [pickBrand, setPickBrand] = useState('all');
+  const [pickStatus, setPickStatus] = useState('all');
+  const [selectedSiteIds, setSelectedSiteIds] = useState<Set<number>>(new Set());
+
+  const brandOptions = useMemo(
+    () =>
+      Array.from(new Set(sites.map((s) => (s.m5_brand || '').trim()).filter(Boolean))).sort(),
+    [sites]
+  );
+
+  const filteredPickSites = useMemo(() => {
+    const q = pickSearch.trim().toLowerCase();
+    return sites.filter((s) => {
+      if (pickBrand !== 'all' && (s.m5_brand || '') !== pickBrand) return false;
+      if (pickStatus !== 'all' && s.last_status !== pickStatus) return false;
+      if (!q) return true;
+      return (
+        s.domain.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        (s.m5_brand || '').toLowerCase().includes(q)
+      );
+    });
+  }, [sites, pickBrand, pickStatus, pickSearch]);
+
+  const targetPickSites =
+    selectedSiteIds.size > 0
+      ? sites.filter((s) => selectedSiteIds.has(s.id))
+      : filteredPickSites;
+
+  const allPickSelected =
+    filteredPickSites.length > 0 && filteredPickSites.every((s) => selectedSiteIds.has(s.id));
+
+  const togglePickAll = () => {
+    setSelectedSiteIds((prev) => {
+      const next = new Set(prev);
+      if (allPickSelected) {
+        for (const s of filteredPickSites) next.delete(s.id);
+      } else {
+        for (const s of filteredPickSites) next.add(s.id);
+      }
+      return next;
+    });
+  };
+
+  const togglePickOne = (id: number) => {
+    setSelectedSiteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const handleQuickScan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -253,14 +312,14 @@ export function OverviewTab({
                 Chưa có dữ liệu banner và backlink nào được quét
               </p>
               <p className="text-xs text-slate-500 mt-1 max-w-md">
-                Hệ thống đã thêm sẵn hai site mẫu của bạn là <span className="font-mono text-slate-700">soikeox.com</span> và <span className="font-mono text-slate-700">biaomtv.pro</span>. Vào mục Danh sách site để bấm Quét ngay hoặc dùng ô Quét nhanh phía trên.
+                Vào mục Danh Sách SEO M5 để đồng bộ domain từ API M5 hoặc bấm Quét ngay ở ô phía trên.
               </p>
               <button
                 type="button"
                 onClick={() => onNavigateTab('sites')}
                 className="mt-4 flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
-                Mở Danh sách site
+                Mở Danh Sách SEO M5
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -305,6 +364,128 @@ export function OverviewTab({
           )}
         </div>
       </div>
+
+      {/* Select & Batch Scan Sites Card */}
+      {sites.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Chọn site &amp; Quét đồng loạt</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Lọc hoặc tích chọn các site SEO M5 để quét banner, backlink và tự động đối chiếu.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={pickSearch}
+                  onChange={(e) => setPickSearch(e.target.value)}
+                  placeholder="Tìm domain / brand..."
+                  className="pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
+                />
+              </div>
+              {brandOptions.length > 0 && (
+                <select
+                  value={pickBrand}
+                  onChange={(e) => setPickBrand(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <option value="all">Mọi Brand</option>
+                  {brandOptions.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <select
+                value={pickStatus}
+                onChange={(e) => setPickStatus(e.target.value)}
+                className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+              >
+                <option value="all">Mọi trạng thái</option>
+                {Object.entries(SITE_STATUS_LABELS).map(([k, label]) => (
+                  <option key={k} value={k}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={isAnyScanRunning || targetPickSites.length === 0}
+                onClick={() => void onScanSites(targetPickSites)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+              >
+                {isAnyScanRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                {selectedSiteIds.size > 0
+                  ? `Quét đã chọn (${selectedSiteIds.size})`
+                  : `Quét theo bộ lọc (${filteredPickSites.length})`}
+              </button>
+            </div>
+          </div>
+          <div className="max-h-64 overflow-y-auto overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                <tr>
+                  <th className="py-2 pl-5 pr-2 w-8">
+                    <input
+                      type="checkbox"
+                      checked={allPickSelected}
+                      onChange={togglePickAll}
+                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    />
+                  </th>
+                  <th className="py-2 px-3">Domain</th>
+                  <th className="py-2 px-3">Trạng thái</th>
+                  <th className="py-2 px-3 text-right">Banner (Đ/S)</th>
+                  <th className="py-2 px-3 text-right">Backlink (Đ/S)</th>
+                  <th className="py-2 px-5">QC</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredPickSites.map((s) => (
+                  <tr
+                    key={s.id}
+                    className={selectedSiteIds.has(s.id) ? 'bg-teal-50/40' : 'hover:bg-slate-50/80'}
+                  >
+                    <td className="py-2 pl-5 pr-2">
+                      <input
+                        type="checkbox"
+                        checked={selectedSiteIds.has(s.id)}
+                        onChange={() => togglePickOne(s.id)}
+                        className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                      />
+                    </td>
+                    <td className="py-2 px-3 font-mono text-slate-800">{s.domain}</td>
+                    <td className="py-2 px-3 text-slate-600">{SITE_STATUS_LABELS[s.last_status]}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums">
+                      <span className="text-emerald-700">{s.banner_ok_count ?? 0}</span>/
+                      <span className={(s.banner_fail_count ?? 0) > 0 ? 'text-red-600 font-semibold' : 'text-slate-400'}>
+                        {s.banner_fail_count ?? 0}
+                      </span>
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums">
+                      <span className="text-emerald-700">{s.backlink_ok_count ?? 0}</span>/
+                      <span className={(s.backlink_fail_count ?? 0) > 0 ? 'text-red-600 font-semibold' : 'text-slate-400'}>
+                        {s.backlink_fail_count ?? 0}
+                      </span>
+                    </td>
+                    <td className="py-2 px-5 text-slate-600">
+                      {QC_STATUS_LABELS[s.qc_status || 'pending']}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Recent Scans Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">

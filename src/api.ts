@@ -6,8 +6,21 @@ import type {
   SiteRecord,
 } from './types.ts';
 
+export function withBase(path: string): string {
+  const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+  const clean = path.startsWith('/') ? path : `/${path}`;
+  if (base) return `${base}${clean}`;
+  if (
+    typeof window !== 'undefined' &&
+    (window.location.pathname === '/linklen' || window.location.pathname.startsWith('/linklen/'))
+  ) {
+    return `/linklen${clean}`;
+  }
+  return clean;
+}
+
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
+  const response = await fetch(withBase(url), {
     headers: {
       'Content-Type': 'application/json',
       ...(options?.headers || {}),
@@ -81,6 +94,41 @@ export const api = {
   updateSiteStatus: (id: number, payload: { status: import('./types.ts').SiteStatus; reason?: string }) =>
     requestJson<{ site: SiteRecord }>(`/api/sites/${id}/status`, {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  updateSiteQc: (
+    id: number,
+    payload: { qc_status?: import('./types.ts').QcStatus; qc_note?: string }
+  ) =>
+    requestJson<{ site: SiteRecord }>(`/api/sites/${id}/qc`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  getM5Status: () => requestJson<import('./types.ts').M5ConfigStatus>('/api/m5/status'),
+  syncM5SeoDomains: (payload?: { brand?: string; status?: string; pic?: string }) =>
+    requestJson<{
+      ok: boolean;
+      synced: number;
+      added: number;
+      updated: number;
+      syncedAt: string;
+    }>('/api/m5/sync-seo-domains', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  checkLinksWithM5: (payload: {
+    siteIds?: number[];
+    linkIds?: number[];
+    scope?: 'all' | 'banners' | 'backlinks';
+  }) =>
+    requestJson<{
+      configured: boolean;
+      checked: number;
+      matched: number;
+      unmatched: number;
+      error: string | null;
+    }>('/api/m5/check-links', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   recaptureSiteScreenshot: (id: number) =>
@@ -197,12 +245,18 @@ export const api = {
 
   traceLinksBatch: (payload: {
     siteId?: number;
+    siteIds?: number[];
     linkIds?: number[];
     onlyUnchecked?: boolean;
     limit?: number;
   }) =>
     requestJson<{
       traced: number;
+      m5Configured?: boolean;
+      m5Checked?: number;
+      m5Matched?: number;
+      m5Unmatched?: number;
+      m5Error?: string | null;
       results: Array<{
         id: number;
         redirectCount: number;

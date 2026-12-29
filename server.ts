@@ -22,6 +22,12 @@ import {
   type SiteStatus,
 } from './server/db.ts';
 import { extractCandidatesFromHtml, mergeCandidates } from './server/extractor.ts';
+import {
+  checkDomainsInM5,
+  fetchM5SeoDomains,
+  getM5ConfigStatus,
+  normalizeBareDomain,
+} from './server/m5.ts';
 import { dismissFirstVisitPopups } from './server/popup.ts';
 import { traceRedirects } from './server/redirect.ts';
 import { resolveReviveZones } from './server/revive.ts';
@@ -39,6 +45,31 @@ app.use((_req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
+
+// Support running under /linklen (works whether Nginx strips or preserves the prefix)
+const rawBasePath = (process.env.VITE_BASE_PATH ?? '/linklen/').trim();
+const basePrefix =
+  rawBasePath && rawBasePath !== '/' ? `/${rawBasePath.replace(/^\/+|\/+$/g, '')}` : '';
+if (basePrefix) {
+  app.use((req, _res, next) => {
+    if (process.env.NODE_ENV === 'production') {
+      if (req.url === basePrefix) {
+        req.url = '/';
+      } else if (req.url.startsWith(`${basePrefix}/`)) {
+        req.url = req.url.slice(basePrefix.length) || '/';
+      } else if (req.url.startsWith(`${basePrefix}?`)) {
+        req.url = `/${req.url.slice(basePrefix.length)}`;
+      }
+    } else if (
+      req.url === `${basePrefix}/api` ||
+      req.url.startsWith(`${basePrefix}/api/`) ||
+      req.url.startsWith(`${basePrefix}/api?`)
+    ) {
+      req.url = req.url.slice(basePrefix.length);
+    }
+    next();
+  });
+}
 
 const SiteCreateSchema = z.object({
   url: z.string().min(3).max(500),
@@ -75,11 +106,29 @@ const SiteBulkCheckSchema = z.object({
     .default('auto'),
 });
 
+const SiteQcSchema = z.object({
+  qc_status: z.enum(['pending', 'pass', 'fail', 'check']).optional(),
+  qc_note: z.string().max(500).optional(),
+});
+
+const M5SyncSchema = z.object({
+  brand: z.string().max(100).optional(),
+  status: z.string().max(100).optional(),
+  pic: z.string().max(100).optional(),
+});
+
+const M5CheckLinksSchema = z.object({
+  siteIds: z.array(z.number().int().positive()).max(100).optional(),
+  linkIds: z.array(z.number().int().positive()).max(500).optional(),
+  scope: z.enum(['all', 'banners', 'backlinks']).optional().default('all'),
+});
+
 const TraceBatchSchema = z.object({
   siteId: z.number().int().positive().optional(),
-  linkIds: z.array(z.number().int().positive()).max(40).optional(),
+  siteIds: z.array(z.number().int().positive()).max(100).optional(),
+  linkIds: z.array(z.number().int().positive()).max(100).optional(),
   onlyUnchecked: z.boolean().optional().default(true),
-  limit: z.number().int().min(1).max(40).optional().default(20),
+  limit: z.number().int().min(1).max(100).optional().default(25),
 });
 
 const ScanRequestSchema = z.object({
@@ -340,9 +389,14 @@ app.get('/api/overview', async (_req, res) => {
       .prepare(
         `SELECT
           s.id, s.domain, s.name, s.url, s.group_name, s.last_status, s.last_scanned_at, s.last_scan_mode,
+          s.m5_brand, s.m5_pic, s.m5_status, s.qc_status, s.qc_note,
           COALESCE(SUM(CASE WHEN l.category IN ('banner', 'iframe_ad') THEN 1 ELSE 0 END), 0) AS banners,
           COALESCE(SUM(CASE WHEN l.category IN ('backlink', 'textlink') THEN 1 ELSE 0 END), 0) AS backlinks,
           COALESCE(SUM(CASE WHEN l.category = 'affiliate' THEN 1 ELSE 0 END), 0) AS affiliates,
+          COALESCE(SUM(CASE WHEN l.category IN ('banner', 'iframe_ad') AND l.internal_check_status = 'internal' THEN 1 ELSE 0 END), 0) AS banner_ok_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('banner', 'iframe_ad') AND l.internal_check_status = 'external' THEN 1 ELSE 0 END), 0) AS banner_fail_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('backlink', 'textlink', 'affiliate') AND l.internal_check_status = 'internal' THEN 1 ELSE 0 END), 0) AS backlink_ok_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('backlink', 'textlink', 'affiliate') AND l.internal_check_status = 'external' THEN 1 ELSE 0 END), 0) AS backlink_fail_count,
           COUNT(l.id) AS total_links
         FROM sites s
         LEFT JOIN extracted_links l ON l.site_id = s.id AND l.is_latest = 1
@@ -419,8 +473,14 @@ app.get('/api/sites', (_req, res) => {
         `SELECT
           s.*,
           COALESCE(SUM(CASE WHEN l.category IN ('banner', 'iframe_ad') THEN 1 ELSE 0 END), 0) AS banner_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('banner', 'iframe_ad') AND l.internal_check_status = 'internal' THEN 1 ELSE 0 END), 0) AS banner_ok_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('banner', 'iframe_ad') AND l.internal_check_status = 'external' THEN 1 ELSE 0 END), 0) AS banner_fail_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('banner', 'iframe_ad') AND l.internal_check_status = 'pending' THEN 1 ELSE 0 END), 0) AS banner_pending_count,
           COALESCE(SUM(CASE WHEN l.category IN ('backlink', 'textlink') THEN 1 ELSE 0 END), 0) AS backlink_count,
           COALESCE(SUM(CASE WHEN l.category = 'affiliate' THEN 1 ELSE 0 END), 0) AS affiliate_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('backlink', 'textlink', 'affiliate') AND l.internal_check_status = 'internal' THEN 1 ELSE 0 END), 0) AS backlink_ok_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('backlink', 'textlink', 'affiliate') AND l.internal_check_status = 'external' THEN 1 ELSE 0 END), 0) AS backlink_fail_count,
+          COALESCE(SUM(CASE WHEN l.category IN ('backlink', 'textlink', 'affiliate') AND l.internal_check_status = 'pending' THEN 1 ELSE 0 END), 0) AS backlink_pending_count,
           COALESCE(SUM(CASE WHEN l.link_type = 'dofollow' THEN 1 ELSE 0 END), 0) AS dofollow_count,
           COALESCE(SUM(CASE WHEN l.link_type != 'dofollow' THEN 1 ELSE 0 END), 0) AS nofollow_count,
           COUNT(l.id) AS total_links
@@ -577,6 +637,130 @@ app.patch('/api/sites/:id/status', (req, res) => {
   );
   const updated = db.prepare('SELECT * FROM sites WHERE id = ?').get(id);
   return res.json({ site: updated });
+});
+
+// 2b2. Inline site QC status & note update
+app.patch('/api/sites/:id/qc', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID website không hợp lệ' });
+  }
+  const parsed = SiteQcSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Dữ liệu QC không hợp lệ' });
+  }
+  const existing = db.prepare('SELECT id, qc_status, qc_note FROM sites WHERE id = ?').get(id) as
+    | { id: number; qc_status: string; qc_note: string }
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy website' });
+  }
+  const nextQcStatus = parsed.data.qc_status ?? existing.qc_status ?? 'pending';
+  const nextQcNote = parsed.data.qc_note !== undefined ? parsed.data.qc_note.trim() : existing.qc_note || '';
+  db.prepare('UPDATE sites SET qc_status = ?, qc_note = ? WHERE id = ?').run(nextQcStatus, nextQcNote, id);
+  const updated = db.prepare('SELECT * FROM sites WHERE id = ?').get(id);
+  return res.json({ site: updated });
+});
+
+// 2b3. External M5 API status, SEO domain sync & link verification
+app.get('/api/m5/status', (_req, res) => {
+  res.json(getM5ConfigStatus());
+});
+
+app.post('/api/m5/sync-seo-domains', async (req, res) => {
+  const parsed = M5SyncSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Bộ lọc đồng bộ M5 không hợp lệ' });
+  }
+  const status = getM5ConfigStatus();
+  if (!status.configured) {
+    return res.status(503).json({
+      error: `Chưa cấu hình ${status.missing.join(', ')} trên server (Settings > Secrets hoặc .env).`,
+      missing: status.missing,
+    });
+  }
+
+  try {
+    const records = await fetchM5SeoDomains({
+      brand: parsed.data.brand,
+      status: parsed.data.status,
+      pic: parsed.data.pic,
+    });
+
+    const now = new Date().toISOString();
+    let added = 0;
+    let updated = 0;
+
+    const findStmt = db.prepare('SELECT id, name, group_name, notes FROM sites WHERE domain = ?');
+    const insertStmt = db.prepare(
+      `INSERT INTO sites (domain, url, name, group_name, notes, last_status, qc_status, qc_note, m5_brand, m5_pic, m5_status, m5_synced_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', 'pending', '', ?, ?, ?, ?, ?)`
+    );
+    const updateStmt = db.prepare(
+      `UPDATE sites
+       SET url = ?, name = ?, group_name = ?, m5_brand = ?, m5_pic = ?, m5_status = ?, m5_synced_at = ?
+       WHERE id = ?`
+    );
+
+    const runSync = db.transaction(() => {
+      for (const rec of records) {
+        let normalizedUrl = rec.url;
+        let normalizedDomain = rec.domain;
+        try {
+          const norm = normalizeDomain(rec.url);
+          normalizedUrl = norm.url;
+          normalizedDomain = norm.domain;
+        } catch {
+          // keep fallback
+        }
+        const existing = findStmt.get(normalizedDomain) as
+          | { id: number; name: string; group_name: string; notes: string }
+          | undefined;
+        const groupName = rec.brand || 'SEO M5';
+        if (existing) {
+          const nextName = existing.name && existing.name !== normalizedDomain ? existing.name : rec.name || normalizedDomain;
+          updateStmt.run(
+            normalizedUrl,
+            nextName,
+            rec.brand || existing.group_name || 'SEO M5',
+            rec.brand || null,
+            rec.pic || null,
+            rec.status || null,
+            now,
+            existing.id
+          );
+          updated++;
+        } else {
+          insertStmt.run(
+            normalizedDomain,
+            normalizedUrl,
+            rec.name || normalizedDomain,
+            groupName,
+            rec.notes || '',
+            rec.brand || null,
+            rec.pic || null,
+            rec.status || null,
+            now,
+            now
+          );
+          added++;
+        }
+      }
+    });
+    runSync();
+
+    return res.json({
+      ok: true,
+      synced: records.length,
+      added,
+      updated,
+      syncedAt: now,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Không thể đồng bộ dữ liệu từ M5 SEO API',
+    });
+  }
 });
 
 // 2c. Serve & recapture site screenshots securely
@@ -1186,6 +1370,8 @@ app.get('/api/links', (req, res) => {
     const linkType = typeof req.query.link_type === 'string' ? req.query.link_type : '';
     const placement = typeof req.query.placement === 'string' ? req.query.placement : '';
     const userStatus = typeof req.query.user_status === 'string' ? req.query.user_status : '';
+    const internalCheckStatus =
+      typeof req.query.internal_check_status === 'string' ? req.query.internal_check_status : '';
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 250));
 
@@ -1232,6 +1418,10 @@ app.get('/api/links', (req, res) => {
     if (['active', 'verified', 'check', 'removed'].includes(userStatus)) {
       where.push('l.user_status = ?');
       args.push(userStatus);
+    }
+    if (['internal', 'external', 'pending'].includes(internalCheckStatus)) {
+      where.push('l.internal_check_status = ?');
+      args.push(internalCheckStatus);
     }
     if (q) {
       const like = `%${q}%`;
@@ -1309,14 +1499,70 @@ app.delete('/api/links/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-// 5b. Target link redirect chain tracer (single & batch)
+// Helper: Compare resolved redirect/target domains against external M5 check API
+async function applyM5CheckToLinks(
+  rows: Array<{ id: number; final_domain?: string | null; target_domain?: string | null }>
+): Promise<{
+  configured: boolean;
+  checked: number;
+  matched: number;
+  unmatched: number;
+  error: string | null;
+}> {
+  const status = getM5ConfigStatus();
+  if (!status.configured) {
+    return { configured: false, checked: 0, matched: 0, unmatched: 0, error: null };
+  }
+  const domainById = new Map<number, string>();
+  const domains: string[] = [];
+  for (const r of rows) {
+    const d = normalizeBareDomain(r.final_domain || r.target_domain || '');
+    if (d) {
+      domainById.set(r.id, d);
+      domains.push(d);
+    }
+  }
+  if (domains.length === 0) {
+    return { configured: true, checked: 0, matched: 0, unmatched: 0, error: null };
+  }
+
+  try {
+    const checkMap = await checkDomainsInM5(domains);
+    const now = new Date().toISOString();
+    const updateStmt = db.prepare(
+      'UPDATE extracted_links SET internal_check_status = ?, m5_checked_at = ? WHERE id = ?'
+    );
+    let matched = 0;
+    let unmatched = 0;
+    const runUpdates = db.transaction(() => {
+      for (const [id, domain] of domainById.entries()) {
+        const isMatch = checkMap.get(domain) === true;
+        updateStmt.run(isMatch ? 'internal' : 'external', now, id);
+        if (isMatch) matched++;
+        else unmatched++;
+      }
+    });
+    runUpdates();
+    return { configured: true, checked: matched + unmatched, matched, unmatched, error: null };
+  } catch (err) {
+    return {
+      configured: true,
+      checked: 0,
+      matched: 0,
+      unmatched: 0,
+      error: err instanceof Error ? err.message : 'Lỗi kiểm tra domain trên M5 API',
+    };
+  }
+}
+
+// 5b. Target link redirect chain tracer (single & batch) + automatic M5 check
 app.post('/api/links/:id/trace-redirects', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'ID liên kết không hợp lệ' });
   }
-  const existing = db.prepare('SELECT * FROM extracted_links WHERE id = ?').get(id) as
-    | { id: number; target_url: string }
+  const existing = db.prepare('SELECT id, target_url, target_domain FROM extracted_links WHERE id = ?').get(id) as
+    | { id: number; target_url: string; target_domain: string }
     | undefined;
   if (!existing) {
     return res.status(404).json({ error: 'Không tìm thấy liên kết' });
@@ -1337,14 +1583,19 @@ app.post('/api/links/:id/trace-redirects', async (req, res) => {
       trace.checkedAt,
       existing.id
     );
+
+    const m5Result = await applyM5CheckToLinks([
+      { id: existing.id, final_domain: trace.finalDomain, target_domain: existing.target_domain },
+    ]);
+
     const updated = db
       .prepare(
         `SELECT l.*, s.domain AS site_domain, s.name AS site_name
          FROM extracted_links l JOIN sites s ON s.id = l.site_id
          WHERE l.id = ?`
       )
-      .get(existing.id);
-    return res.json({ link: updated, trace });
+      .get(existing.id) as Record<string, unknown>;
+    return res.json({ link: updated, trace, m5: m5Result });
   } catch (err) {
     return res.status(502).json({
       error: err instanceof Error ? err.message : 'Không thể kiểm tra chuỗi redirect',
@@ -1358,16 +1609,19 @@ app.post('/api/links/trace-redirects-batch', async (req, res) => {
     return res.status(400).json({ error: 'Yêu cầu kiểm tra redirect không hợp lệ' });
   }
 
-  let rows: Array<{ id: number; target_url: string }> = [];
+  let rows: Array<{ id: number; target_url: string; target_domain: string }> = [];
   if (parsed.data.linkIds && parsed.data.linkIds.length > 0) {
     const placeholders = parsed.data.linkIds.map(() => '?').join(',');
     rows = db
-      .prepare(`SELECT id, target_url FROM extracted_links WHERE id IN (${placeholders})`)
+      .prepare(`SELECT id, target_url, target_domain FROM extracted_links WHERE id IN (${placeholders})`)
       .all(...parsed.data.linkIds) as typeof rows;
   } else {
     const where = ['is_latest = 1'];
     const args: unknown[] = [];
-    if (parsed.data.siteId) {
+    if (parsed.data.siteIds && parsed.data.siteIds.length > 0) {
+      where.push(`site_id IN (${parsed.data.siteIds.map(() => '?').join(',')})`);
+      args.push(...parsed.data.siteIds);
+    } else if (parsed.data.siteId) {
       where.push('site_id = ?');
       args.push(parsed.data.siteId);
     }
@@ -1376,7 +1630,7 @@ app.post('/api/links/trace-redirects-batch', async (req, res) => {
     }
     rows = db
       .prepare(
-        `SELECT id, target_url FROM extracted_links WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`
+        `SELECT id, target_url, target_domain FROM extracted_links WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`
       )
       .all(...args, parsed.data.limit) as typeof rows;
   }
@@ -1395,9 +1649,10 @@ app.post('/api/links/trace-redirects-batch', async (req, res) => {
     finalDomain: string;
     error: string | null;
   }> = [];
+  const forM5Check: Array<{ id: number; final_domain: string; target_domain: string }> = [];
 
   let cursor = 0;
-  const workerCount = Math.min(3, rows.length);
+  const workerCount = Math.min(4, rows.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (cursor < rows.length) {
@@ -1420,20 +1675,86 @@ app.post('/api/links/trace-redirects-batch', async (req, res) => {
             finalDomain: trace.finalDomain,
             error: trace.error,
           });
+          forM5Check.push({
+            id: row.id,
+            final_domain: trace.finalDomain,
+            target_domain: row.target_domain,
+          });
         } catch (err) {
+          const now = new Date().toISOString();
+          updateStmt.run(0, row.target_url, row.target_domain, '[]', 'pending', now, row.id);
           results.push({
             id: row.id,
             redirectCount: 0,
             finalUrl: row.target_url,
-            finalDomain: '',
+            finalDomain: row.target_domain,
             error: err instanceof Error ? err.message : 'Lỗi kết nối',
+          });
+          forM5Check.push({
+            id: row.id,
+            final_domain: '',
+            target_domain: row.target_domain,
           });
         }
       }
     })
   );
 
-  return res.json({ traced: results.length, results });
+  const m5Result = await applyM5CheckToLinks(forM5Check);
+
+  return res.json({
+    traced: results.length,
+    results,
+    m5Configured: m5Result.configured,
+    m5Checked: m5Result.checked,
+    m5Matched: m5Result.matched,
+    m5Unmatched: m5Result.unmatched,
+    m5Error: m5Result.error,
+  });
+});
+
+// 5c. Check existing links directly against M5 check API
+app.post('/api/m5/check-links', async (req, res) => {
+  const parsed = M5CheckLinksSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Yêu cầu kiểm tra M5 không hợp lệ' });
+  }
+  const status = getM5ConfigStatus();
+  if (!status.configured) {
+    return res.status(503).json({
+      error: `Chưa cấu hình ${status.missing.join(', ')} trên server (Settings > Secrets hoặc .env).`,
+      missing: status.missing,
+    });
+  }
+
+  let rows: Array<{ id: number; final_domain: string | null; target_domain: string | null }> = [];
+  if (parsed.data.linkIds && parsed.data.linkIds.length > 0) {
+    const placeholders = parsed.data.linkIds.map(() => '?').join(',');
+    rows = db
+      .prepare(`SELECT id, final_domain, target_domain FROM extracted_links WHERE id IN (${placeholders})`)
+      .all(...parsed.data.linkIds) as typeof rows;
+  } else {
+    const where = ['is_latest = 1'];
+    const args: unknown[] = [];
+    if (parsed.data.siteIds && parsed.data.siteIds.length > 0) {
+      where.push(`site_id IN (${parsed.data.siteIds.map(() => '?').join(',')})`);
+      args.push(...parsed.data.siteIds);
+    }
+    if (parsed.data.scope === 'banners') {
+      where.push("category IN ('banner', 'iframe_ad')");
+    } else if (parsed.data.scope === 'backlinks') {
+      where.push("category IN ('backlink', 'textlink', 'affiliate')");
+    }
+    rows = db
+      .prepare(`SELECT id, final_domain, target_domain FROM extracted_links WHERE ${where.join(' AND ')} LIMIT 500`)
+      .all(...args) as typeof rows;
+  }
+
+  const m5Result = await applyM5CheckToLinks(rows);
+  if (m5Result.error) {
+    return res.status(502).json({ error: m5Result.error });
+  }
+  return res.json(m5Result);
 });
 
 // 6. Scans History & Diff
@@ -1599,7 +1920,11 @@ app.get('/api/export/csv', (req, res) => {
           r.redirect_count ?? '',
           r.final_url || '',
           r.final_domain || '',
-          r.internal_check_status || 'pending',
+          r.internal_check_status === 'internal'
+            ? 'Đúng'
+            : r.internal_check_status === 'external'
+              ? 'Sai'
+              : 'Chưa check',
           r.anchor_text,
           r.image_url || '',
           r.image_size || '',
@@ -1641,6 +1966,9 @@ async function startServer() {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
+      app.use('/assets', (_req, res) => {
+        res.status(404).send('Asset not found');
+      });
       app.get('*', (_req, res) => {
         res.sendFile(path.resolve(distDir, 'index.html'));
       });

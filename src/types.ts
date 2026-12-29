@@ -21,6 +21,14 @@ export type PlacementType =
   | 'menu'
   | 'unknown';
 export type UserLinkStatus = 'active' | 'verified' | 'check' | 'removed';
+export type QcStatus = 'pending' | 'pass' | 'fail' | 'check';
+export type M5MatchStatus = 'pending' | 'internal' | 'external';
+
+export interface M5ConfigStatus {
+  configured: boolean;
+  missing: string[];
+  baseHost: string | null;
+}
 
 export interface SiteRecord {
   id: number;
@@ -38,9 +46,21 @@ export interface SiteRecord {
   screenshot_path?: string | null;
   inactive_reason?: string | null;
   screenshot_updated_at?: string | null;
+  m5_brand?: string | null;
+  m5_pic?: string | null;
+  m5_status?: string | null;
+  m5_synced_at?: string | null;
+  qc_status?: QcStatus;
+  qc_note?: string;
   banner_count?: number;
+  banner_ok_count?: number;
+  banner_fail_count?: number;
+  banner_pending_count?: number;
   backlink_count?: number;
   affiliate_count?: number;
+  backlink_ok_count?: number;
+  backlink_fail_count?: number;
+  backlink_pending_count?: number;
   dofollow_count?: number;
   nofollow_count?: number;
   total_links?: number;
@@ -85,8 +105,9 @@ export interface ExtractedLinkRecord {
   final_url?: string | null;
   final_domain?: string | null;
   redirect_chain_json?: string | null;
-  internal_check_status?: 'pending' | 'internal' | 'external';
+  internal_check_status?: M5MatchStatus;
   redirect_checked_at?: string | null;
+  m5_checked_at?: string | null;
 }
 
 export interface ScanRecord {
@@ -177,9 +198,18 @@ export interface OverviewResponse {
     last_status: SiteStatus;
     last_scanned_at: string | null;
     last_scan_mode: ScanMode | null;
+    m5_brand?: string | null;
+    m5_pic?: string | null;
+    m5_status?: string | null;
+    qc_status?: QcStatus;
+    qc_note?: string;
     banners: number;
     backlinks: number;
     affiliates: number;
+    banner_ok_count?: number;
+    banner_fail_count?: number;
+    backlink_ok_count?: number;
+    backlink_fail_count?: number;
     total_links: number;
   }>;
   topTargets: Array<{
@@ -277,6 +307,19 @@ export const SITE_STATUS_LABELS: Record<SiteStatus, string> = {
   inactive: 'Inactive (trống)',
   blocked: 'Bị chặn / WAF',
   error: 'Bị lỗi',
+};
+
+export const QC_STATUS_LABELS: Record<QcStatus, string> = {
+  pending: 'Chưa QC',
+  pass: 'Đạt',
+  fail: 'Lỗi QC',
+  check: 'Cần kiểm tra',
+};
+
+export const M5_MATCH_LABELS: Record<M5MatchStatus, string> = {
+  pending: 'Chưa check',
+  internal: 'Đúng',
+  external: 'Sai',
 };
 
 export const SCAN_MODE_LABELS: Record<ScanMode, string> = {

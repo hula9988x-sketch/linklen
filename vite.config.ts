@@ -4,13 +4,20 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(({mode}) => {
+export default defineConfig(({command, mode}) => {
   const env = loadEnv(mode, process.cwd(), '');
   const disableHmr = (process.env.DISABLE_HMR ?? env.DISABLE_HMR) === 'true';
   const rawHmrPort = Number(process.env.HMR_PORT ?? env.HMR_PORT);
   const hmrPort = Number.isInteger(rawHmrPort) && rawHmrPort > 0 && rawHmrPort < 65536 ? rawHmrPort : 24688;
+  const defaultBase = command === 'build' || !disableHmr ? '/linklen/' : '/';
+  const rawBase = (process.env.VITE_BASE_PATH ?? env.VITE_BASE_PATH ?? defaultBase).trim();
+  const normalizedBase =
+    rawBase && rawBase !== '/'
+      ? `/${rawBase.replace(/^\/+|\/+$/g, '')}/`
+      : '/';
 
   return {
+    base: normalizedBase,
     plugins: [
       react(),
       tailwindcss(),

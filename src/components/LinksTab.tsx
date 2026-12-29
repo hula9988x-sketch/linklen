@@ -1,4 +1,5 @@
 import {
+  ArrowRight,
   Download,
   ExternalLink,
   GitBranch,
@@ -6,18 +7,21 @@ import {
   List,
   Loader2,
   Pencil,
+  Play,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
-import { api } from '../api.ts';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, withBase } from '../api.ts';
 import {
   CATEGORY_LABELS,
   type ExtractedLinkRecord,
   formatShortDateTime,
   LINK_TYPE_LABELS,
+  M5_MATCH_LABELS,
   PLACEMENT_LABELS,
+  type RedirectHop,
   type SiteRecord,
   safeHttpUrl,
   USER_STATUS_LABELS,
@@ -30,7 +34,20 @@ interface LinksTabProps {
   sites: SiteRecord[];
   initialSiteFilter?: number;
   refreshSignal: number;
+  isAnyScanRunning: boolean;
+  onScanSites: (list: SiteRecord[]) => Promise<void>;
+  onRefreshGlobal: () => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+function parseHops(raw: string | null | undefined): RedirectHop[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as RedirectHop[]) : [];
+  } catch {
+    return [];
+  }
 }
 
 export function LinksTab({
@@ -38,6 +55,9 @@ export function LinksTab({
   sites,
   initialSiteFilter,
   refreshSignal,
+  isAnyScanRunning,
+  onScanSites,
+  onRefreshGlobal,
   onNotify,
 }: LinksTabProps) {
   const [links, setLinks] = useState<ExtractedLinkRecord[]>([]);
@@ -49,7 +69,11 @@ export function LinksTab({
   );
   const [linkTypeFilter, setLinkTypeFilter] = useState<string>('all');
   const [placementFilter, setPlacementFilter] = useState<string>('all');
-  const [viewMode, setViewMode] = useState<'grid' | 'table'>(mode === 'banners' ? 'grid' : 'table');
+  const [m5Filter, setM5Filter] = useState<string>('all');
+  // Default BOTH Banner & QC and Backlink & Textlink to clean table view
+  const [viewMode, setViewMode] = useState<'grid' | 'table'>('table');
+
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
   const [editing, setEditing] = useState<ExtractedLinkRecord | null>(null);
   const [editBrand, setEditBrand] = useState('');
@@ -61,11 +85,15 @@ export function LinksTab({
 
   const [tracingLinkIds, setTracingLinkIds] = useState<Set<number>>(new Set());
   const [batchTracing, setBatchTracing] = useState(false);
+  const [autoTracing, setAutoTracing] = useState(false);
   const [redirectModalLink, setRedirectModalLink] = useState<ExtractedLinkRecord | null>(null);
+  const autoAttemptedRef = useRef<Set<number>>(new Set());
+  const autoRunningRef = useRef(false);
 
   useEffect(() => {
     setCategoryFilter(mode === 'banners' ? 'banners_group' : 'backlinks_group');
-    setViewMode(mode === 'banners' ? 'grid' : 'table');
+    setViewMode('table');
+    setSelectedIds(new Set());
   }, [mode]);
 
   useEffect(() => {
@@ -83,6 +111,7 @@ export function LinksTab({
         category: categoryFilter,
         link_type: linkTypeFilter,
         placement: placementFilter,
+        internal_check_status: m5Filter !== 'all' ? m5Filter : undefined,
         q: search.trim() || undefined,
         limit: 300,
       });
@@ -92,7 +121,7 @@ export function LinksTab({
     } finally {
       setLoading(false);
     }
-  }, [siteFilter, categoryFilter, linkTypeFilter, placementFilter, search, onNotify]);
+  }, [siteFilter, categoryFilter, linkTypeFilter, placementFilter, m5Filter, search, onNotify]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -100,6 +129,75 @@ export function LinksTab({
     }, search ? 220 : 0);
     return () => clearTimeout(timer);
   }, [loadLinks, refreshSignal, search]);
+
+  // Drop selected IDs that are no longer visible
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(links.map((l) => l.id));
+      const next = new Set<number>();
+      let changed = false;
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [links]);
+
+  // Automatically resolve unchecked redirects & run M5 comparison without requiring user clicks
+  useEffect(() => {
+    if (loading || autoRunningRef.current || links.length === 0) return;
+    const pending = links
+      .filter((l) => !l.redirect_checked_at && !autoAttemptedRef.current.has(l.id))
+      .slice(0, 20)
+      .map((l) => l.id);
+
+    if (pending.length === 0) return;
+    for (const id of pending) autoAttemptedRef.current.add(id);
+
+    autoRunningRef.current = true;
+    setAutoTracing(true);
+    void api
+      .traceLinksBatch({ linkIds: pending })
+      .then(async () => {
+        await loadLinks();
+        await onRefreshGlobal();
+      })
+      .catch(() => null)
+      .finally(() => {
+        autoRunningRef.current = false;
+        setAutoTracing(false);
+      });
+  }, [links, loading, loadLinks, onRefreshGlobal]);
+
+  const allSelected = links.length > 0 && selectedIds.size === links.length;
+  const targetLinks = useMemo(
+    () => (selectedIds.size > 0 ? links.filter((l) => selectedIds.has(l.id)) : links),
+    [links, selectedIds]
+  );
+
+  const uniqueTargetSites = useMemo(() => {
+    const ids = new Set(targetLinks.map((l) => l.site_id));
+    return sites.filter((s) => ids.has(s.id));
+  }, [targetLinks, sites]);
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(links.map((l) => l.id)));
+    }
+  };
+
+  const toggleSelectOne = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const openEditor = (item: ExtractedLinkRecord) => {
     setEditing(item);
@@ -137,6 +235,7 @@ export function LinksTab({
       await api.deleteLink(id);
       onNotify('Đã xóa liên kết khỏi dữ liệu', 'success');
       setLinks((prev) => prev.filter((item) => item.id !== id));
+      await onRefreshGlobal();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xóa thất bại', 'error');
     }
@@ -150,10 +249,17 @@ export function LinksTab({
       if (openModal || redirectModalLink?.id === item.id) {
         setRedirectModalLink(res.link);
       }
+      const matchLabel =
+        res.link.internal_check_status === 'internal'
+          ? ' · M5: Đúng'
+          : res.link.internal_check_status === 'external'
+            ? ' · M5: Sai'
+            : '';
       onNotify(
-        `Đã kiểm tra redirect: ${res.trace.redirectCount} lần chuyển hướng → ${res.trace.finalDomain || '—'}`,
+        `Đã kiểm tra redirect: ${res.trace.redirectCount} lần chuyển hướng → ${res.trace.finalDomain || '—'}${matchLabel}`,
         'success'
       );
+      await onRefreshGlobal();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Kiểm tra redirect thất bại', 'error');
     } finally {
@@ -165,20 +271,20 @@ export function LinksTab({
     }
   };
 
-  const handleTraceBatch = async () => {
-    const uncheckedIds = links
-      .filter((l) => !l.redirect_checked_at)
-      .slice(0, 20)
-      .map((l) => l.id);
-    if (uncheckedIds.length === 0) {
-      onNotify('Tất cả link đang hiển thị đều đã được kiểm tra redirect.', 'success');
-      return;
-    }
+  const handleTraceAndCheckM5Batch = async () => {
+    const ids = targetLinks.slice(0, 80).map((l) => l.id);
+    if (ids.length === 0) return;
     setBatchTracing(true);
     try {
-      const res = await api.traceLinksBatch({ linkIds: uncheckedIds });
-      onNotify(`Đã kiểm tra chuỗi redirect cho ${res.traced} liên kết.`, 'success');
+      const res = await api.traceLinksBatch({ linkIds: ids });
+      const m5Part = res.m5Configured
+        ? res.m5Error
+          ? ` (Lỗi M5: ${res.m5Error})`
+          : ` · M5: ${res.m5Matched ?? 0} Đúng / ${res.m5Unmatched ?? 0} Sai`
+        : '';
+      onNotify(`Đã kiểm tra redirect cho ${res.traced} liên kết${m5Part}.`, 'success');
       await loadLinks();
+      await onRefreshGlobal();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Kiểm tra redirect hàng loạt thất bại', 'error');
     } finally {
@@ -186,9 +292,16 @@ export function LinksTab({
     }
   };
 
-  const csvHref = `/api/export/csv?category=${encodeURIComponent(
-    mode === 'banners' ? 'banners_group' : 'backlinks_group'
-  )}${siteFilter !== 'all' ? `&site_id=${encodeURIComponent(siteFilter)}` : ''}`;
+  const handleRescanSites = () => {
+    if (isAnyScanRunning || uniqueTargetSites.length === 0) return;
+    void onScanSites(uniqueTargetSites);
+  };
+
+  const csvHref = withBase(
+    `/api/export/csv?category=${encodeURIComponent(
+      mode === 'banners' ? 'banners_group' : 'backlinks_group'
+    )}${siteFilter !== 'all' ? `&site_id=${encodeURIComponent(siteFilter)}` : ''}`
+  );
 
   const filterButtons =
     mode === 'banners'
@@ -204,11 +317,85 @@ export function LinksTab({
           { id: 'affiliate', label: 'Affiliate' },
         ];
 
+  const renderM5Badge = (status?: string) => {
+    const key = (status === 'internal' || status === 'external' ? status : 'pending') as
+      | 'internal'
+      | 'external'
+      | 'pending';
+    const label = M5_MATCH_LABELS[key];
+    return (
+      <span
+        className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold whitespace-nowrap ${
+          key === 'internal'
+            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+            : key === 'external'
+              ? 'bg-red-50 text-red-700 border border-red-200'
+              : 'bg-slate-100 text-slate-500 border border-slate-200'
+        }`}
+      >
+        {label}
+      </span>
+    );
+  };
+
+  const renderInlineRedirect = (item: ExtractedLinkRecord) => {
+    if (!item.redirect_checked_at) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+          {autoTracing || tracingLinkIds.has(item.id) ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin" />
+              Đang lấy redirect...
+            </>
+          ) : (
+            'Chưa kiểm tra'
+          )}
+        </span>
+      );
+    }
+    const hops = parseHops(item.redirect_chain_json);
+    const domainChain = Array.from(
+      new Set(
+        hops
+          .map((h) => h.domain)
+          .filter(Boolean)
+      )
+    );
+    const finalDomain = item.final_domain || item.target_domain;
+    const hopCount = item.redirect_count ?? 0;
+
+    return (
+      <div className="space-y-0.5 max-w-[260px]">
+        <button
+          type="button"
+          onClick={() => setRedirectModalLink(item)}
+          className="text-left hover:underline group"
+          title={`Xem chi tiết chuỗi redirect (${hopCount} bước)`}
+        >
+          <div className="flex items-center gap-1 text-[11px] font-mono text-teal-800 font-medium">
+            <GitBranch className="w-3 h-3 shrink-0" />
+            <span>{hopCount} redirect</span>
+            <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+            <span className="truncate">{finalDomain || '—'}</span>
+          </div>
+          {domainChain.length > 1 && (
+            <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
+              {domainChain.join(' → ')}
+            </div>
+          )}
+        </button>
+      </div>
+    );
+  };
+
+  const okCount = links.filter((l) => l.internal_check_status === 'internal').length;
+  const failCount = links.filter((l) => l.internal_check_status === 'external').length;
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Filter Toolbar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto max-w-full">
             {filterButtons.map((btn) => (
               <button
@@ -226,18 +413,8 @@ export function LinksTab({
             ))}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <div className="inline-flex items-center p-1 bg-slate-100 rounded-lg">
-              <button
-                type="button"
-                onClick={() => setViewMode('grid')}
-                className={`p-1.5 rounded-md transition-colors ${
-                  viewMode === 'grid' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'
-                }`}
-                aria-label="Hiển thị dạng thẻ"
-              >
-                <LayoutGrid className="w-3.5 h-3.5" />
-              </button>
               <button
                 type="button"
                 onClick={() => setViewMode('table')}
@@ -248,32 +425,65 @@ export function LinksTab({
               >
                 <List className="w-3.5 h-3.5" />
               </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                className={`p-1.5 rounded-md transition-colors ${
+                  viewMode === 'grid' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'
+                }`}
+                aria-label="Hiển thị dạng thẻ"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
             </div>
+
             <button
               type="button"
-              disabled={batchTracing || links.length === 0}
-              onClick={() => void handleTraceBatch()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              title="Kiểm tra số lần redirect & link đích cuối cùng (tối đa 20 link chưa kiểm tra)"
+              disabled={batchTracing || targetLinks.length === 0}
+              onClick={() => void handleTraceAndCheckM5Batch()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title="Kiểm tra redirect & đối chiếu với API m5-check cho các link đã chọn hoặc đang lọc"
             >
               {batchTracing ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <GitBranch className="w-3.5 h-3.5" />
               )}
-              {batchTracing ? 'Đang check...' : 'Check redirect'}
+              {batchTracing
+                ? 'Đang check...'
+                : selectedIds.size > 0
+                  ? `Check Redirect & M5 (${selectedIds.size})`
+                  : `Check Redirect & M5 (${Math.min(targetLinks.length, 80)})`}
             </button>
+
+            <button
+              type="button"
+              disabled={isAnyScanRunning || uniqueTargetSites.length === 0}
+              onClick={handleRescanSites}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title="Quét lại các site nguồn của những link đã chọn hoặc đang lọc"
+            >
+              {isAnyScanRunning ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              {selectedIds.size > 0
+                ? `Quét site đã chọn (${uniqueTargetSites.length})`
+                : `Quét site theo bộ lọc (${uniqueTargetSites.length})`}
+            </button>
+
             <a
               href={csvHref}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
-              Xuất CSV
+              CSV
             </a>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -296,6 +506,17 @@ export function LinksTab({
                 {s.name} ({s.domain})
               </option>
             ))}
+          </select>
+
+          <select
+            value={m5Filter}
+            onChange={(e) => setM5Filter(e.target.value)}
+            className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
+          >
+            <option value="all">Mọi kết quả M5</option>
+            <option value="internal">Đúng (có trong M5)</option>
+            <option value="external">Sai (không có trong M5)</option>
+            <option value="pending">Chưa check M5</option>
           </select>
 
           <select
@@ -326,10 +547,34 @@ export function LinksTab({
       </div>
 
       {/* Count summary */}
-      <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-        <span className="tabular-nums">
-          Hiển thị <span className="font-mono font-medium text-slate-800">{links.length}</span> kết quả mới nhất từ SQLite
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
+        <div className="flex flex-wrap items-center gap-3 tabular-nums">
+          <span>
+            Hiển thị <span className="font-mono font-medium text-slate-800">{links.length}</span> kết quả
+          </span>
+          <span className="text-emerald-700 font-medium font-mono">{okCount} Đúng</span>
+          <span className={failCount > 0 ? 'text-red-600 font-semibold font-mono' : 'text-slate-400 font-mono'}>
+            {failCount} Sai
+          </span>
+          {autoTracing && (
+            <span className="inline-flex items-center gap-1 text-teal-700">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              Đang tự động cập nhật redirect &amp; đối chiếu M5...
+            </span>
+          )}
+        </div>
+        {selectedIds.size > 0 && (
+          <div className="text-teal-800 font-medium">
+            Đã chọn {selectedIds.size} link
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="ml-2 underline text-slate-500 hover:text-slate-800 font-normal"
+            >
+              Bỏ chọn
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Content */}
@@ -343,162 +588,32 @@ export function LinksTab({
             Chưa có {mode === 'banners' ? 'link banner quảng cáo' : 'backlink / textlink'} nào khớp bộ lọc
           </p>
           <p className="text-xs text-slate-500 mt-1">
-            Hãy quét các site SEO/Pub trong danh sách hoặc thay đổi điều kiện lọc ở trên.
+            Hãy quét các site trong Danh Sách SEO M5 hoặc thay đổi điều kiện lọc ở trên.
           </p>
         </div>
-      ) : viewMode === 'grid' ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {links.map((item) => {
-            const safeTarget = safeHttpUrl(item.target_url);
-            return (
-              <article
-                key={item.id}
-                className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col gap-3 hover:border-slate-300 transition-colors"
-              >
-                <BannerThumb
-                  imageUrl={item.image_url}
-                  alt={item.image_alt || item.anchor_text}
-                  brandName={item.brand_name}
-                  className="w-full h-28"
-                />
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <h4 className="text-sm font-semibold text-slate-900 truncate">
-                      {item.brand_name || item.target_domain}
-                    </h4>
-                    <span className="text-[11px] text-slate-500 whitespace-nowrap shrink-0">
-                      {PLACEMENT_LABELS[item.placement]}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                    <span className="font-mono text-slate-700">{item.site_domain}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{CATEGORY_LABELS[item.category]}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{LINK_TYPE_LABELS[item.link_type]}</span>
-                    {item.image_size && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{item.image_size}</span>
-                      </>
-                    )}
-                  </div>
-                  <div className="text-xs font-mono text-teal-800 truncate flex items-center gap-1 pt-0.5">
-                    {safeTarget ? (
-                      <a
-                        href={safeTarget}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="truncate hover:underline flex items-center gap-1"
-                        title={item.target_url}
-                      >
-                        <span className="truncate">{item.target_url}</span>
-                        <ExternalLink className="w-3 h-3 shrink-0" />
-                      </a>
-                    ) : (
-                      <span className="truncate">{item.target_url}</span>
-                    )}
-                  </div>
-                  {(item.user_note || item.ai_note) && (
-                    <p className="text-[11px] text-slate-500 line-clamp-2 leading-relaxed">
-                      {item.user_note || item.ai_note}
-                    </p>
-                  )}
-                  <div className="pt-1 flex items-center justify-between gap-2 text-[11px]">
-                    {item.redirect_checked_at ? (
-                      <button
-                        type="button"
-                        onClick={() => setRedirectModalLink(item)}
-                        className="inline-flex items-center gap-1 font-mono text-teal-800 hover:underline truncate"
-                        title={`Domain cuối: ${item.final_domain || '—'} (bấm xem chi tiết)`}
-                      >
-                        <GitBranch className="w-3 h-3 shrink-0" />
-                        <span className="truncate">
-                          {item.redirect_count ?? 0} redirect → {item.final_domain || '—'}
-                        </span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={tracingLinkIds.has(item.id)}
-                        onClick={() => void handleTraceOne(item, true)}
-                        className="inline-flex items-center gap-1 text-slate-500 hover:text-teal-700 disabled:opacity-50"
-                      >
-                        {tracingLinkIds.has(item.id) ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <GitBranch className="w-3 h-3" />
-                        )}
-                        Kiểm tra redirect
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px]">
-                  <span
-                    className={
-                      item.user_status === 'verified'
-                        ? 'text-emerald-700 font-medium'
-                        : item.user_status === 'check'
-                          ? 'text-amber-700 font-medium'
-                          : item.user_status === 'removed'
-                            ? 'text-slate-400 line-through'
-                            : 'text-slate-600'
-                    }
-                  >
-                    {USER_STATUS_LABELS[item.user_status]}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      disabled={tracingLinkIds.has(item.id)}
-                      onClick={() =>
-                        item.redirect_checked_at ? setRedirectModalLink(item) : void handleTraceOne(item, true)
-                      }
-                      className="p-1.5 text-teal-700 hover:bg-teal-50 disabled:opacity-50 rounded-md"
-                      title="Chi tiết chuỗi redirect"
-                      aria-label="Kiểm tra redirect"
-                    >
-                      {tracingLinkIds.has(item.id) ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <GitBranch className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openEditor(item)}
-                      className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md"
-                      aria-label="Sửa thông tin"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteLink(item.id)}
-                      className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md"
-                      aria-label="Xóa liên kết"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      ) : (
+      ) : viewMode === 'table' ? (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                  <th className="py-2.5 px-4">Site nguồn</th>
-                  <th className="py-2.5 px-4">Brand / Anchor</th>
-                  <th className="py-2.5 px-4">Link đích</th>
-                  <th className="py-2.5 px-4">Phân loại · Vị trí</th>
-                  <th className="py-2.5 px-4">SEO</th>
-                  <th className="py-2.5 px-4">Trạng thái</th>
+                  <th className="py-2.5 pl-4 pr-2 w-8">
+                    <input
+                      type="checkbox"
+                      aria-label="Chọn tất cả liên kết"
+                      checked={allSelected}
+                      onChange={toggleSelectAll}
+                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    />
+                  </th>
+                  {mode === 'banners' && <th className="py-2.5 px-3 w-28">Banner</th>}
+                  <th className="py-2.5 px-3">Site nguồn</th>
+                  <th className="py-2.5 px-3">Brand / Anchor</th>
+                  <th className="py-2.5 px-3">Link đích</th>
+                  <th className="py-2.5 px-3">Redirect (Tự động)</th>
+                  <th className="py-2.5 px-3">Kết quả M5</th>
+                  <th className="py-2.5 px-3">Loại · Vị trí</th>
+                  <th className="py-2.5 px-3">SEO</th>
                   <th className="py-2.5 px-4 text-right">Thao tác</th>
                 </tr>
               </thead>
@@ -506,14 +621,38 @@ export function LinksTab({
                 {links.map((item) => {
                   const safeTarget = safeHttpUrl(item.target_url);
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3 px-4 whitespace-nowrap">
+                    <tr
+                      key={item.id}
+                      className={`transition-colors ${
+                        selectedIds.has(item.id) ? 'bg-teal-50/40' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
+                      <td className="py-3 pl-4 pr-2 align-top">
+                        <input
+                          type="checkbox"
+                          aria-label={`Chọn liên kết ${item.target_domain}`}
+                          checked={selectedIds.has(item.id)}
+                          onChange={() => toggleSelectOne(item.id)}
+                          className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                        />
+                      </td>
+                      {mode === 'banners' && (
+                        <td className="py-2.5 px-3 align-top">
+                          <BannerThumb
+                            imageUrl={item.image_url}
+                            alt={item.image_alt || item.anchor_text}
+                            brandName={item.brand_name}
+                            className="w-24 h-12"
+                          />
+                        </td>
+                      )}
+                      <td className="py-3 px-3 whitespace-nowrap align-top">
                         <div className="font-mono font-medium text-slate-800">{item.site_domain}</div>
                         <div className="text-[11px] text-slate-400 tabular-nums">
                           {formatShortDateTime(item.created_at)}
                         </div>
                       </td>
-                      <td className="py-3 px-4 max-w-[200px]">
+                      <td className="py-3 px-3 max-w-[180px] align-top">
                         <div className="font-medium text-slate-900 truncate">
                           {item.brand_name || '—'}
                         </div>
@@ -521,7 +660,7 @@ export function LinksTab({
                           {item.anchor_text || '(không có anchor)'}
                         </div>
                       </td>
-                      <td className="py-3 px-4 max-w-[260px]">
+                      <td className="py-3 px-3 max-w-[230px] align-top">
                         {safeTarget ? (
                           <a
                             href={safeTarget}
@@ -536,43 +675,19 @@ export function LinksTab({
                         ) : (
                           <span className="font-mono text-slate-600 truncate block">{item.target_url}</span>
                         )}
-                        <div className="text-[11px] font-mono text-slate-400 truncate">
+                        <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
                           {item.target_domain}
                         </div>
-                        <div className="mt-1">
-                          {item.redirect_checked_at ? (
-                            <button
-                              type="button"
-                              onClick={() => setRedirectModalLink(item)}
-                              className="inline-flex items-center gap-1 text-[11px] font-mono text-teal-800 hover:underline truncate max-w-full"
-                            >
-                              <GitBranch className="w-3 h-3 shrink-0" />
-                              <span className="truncate">
-                                {item.redirect_count ?? 0} hop → {item.final_domain || '—'}
-                              </span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={tracingLinkIds.has(item.id)}
-                              onClick={() => void handleTraceOne(item, true)}
-                              className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-teal-700 disabled:opacity-50"
-                            >
-                              {tracingLinkIds.has(item.id) ? (
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                              ) : (
-                                <GitBranch className="w-3 h-3" />
-                              )}
-                              Check redirect
-                            </button>
-                          )}
-                        </div>
                       </td>
-                      <td className="py-3 px-4 whitespace-nowrap text-slate-600">
+                      <td className="py-3 px-3 align-top">{renderInlineRedirect(item)}</td>
+                      <td className="py-3 px-3 whitespace-nowrap align-top">
+                        {renderM5Badge(item.internal_check_status)}
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap text-slate-600 align-top">
                         <div>{CATEGORY_LABELS[item.category]}</div>
                         <div className="text-[11px] text-slate-400">{PLACEMENT_LABELS[item.placement]}</div>
                       </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
+                      <td className="py-3 px-3 whitespace-nowrap align-top">
                         <span
                           className={
                             item.link_type === 'dofollow'
@@ -583,29 +698,14 @@ export function LinksTab({
                           {LINK_TYPE_LABELS[item.link_type]}
                         </span>
                       </td>
-                      <td className="py-3 px-4 whitespace-nowrap text-slate-600">
-                        <span
-                          className={
-                            item.user_status === 'verified'
-                              ? 'text-emerald-700 font-medium'
-                              : item.user_status === 'check'
-                                ? 'text-amber-700 font-medium'
-                                : ''
-                          }
-                        >
-                          {USER_STATUS_LABELS[item.user_status]}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <td className="py-3 px-4 text-right whitespace-nowrap align-top">
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
                             disabled={tracingLinkIds.has(item.id)}
-                            onClick={() =>
-                              item.redirect_checked_at ? setRedirectModalLink(item) : void handleTraceOne(item, true)
-                            }
+                            onClick={() => void handleTraceOne(item, true)}
                             className="p-1.5 text-teal-700 hover:bg-teal-50 disabled:opacity-50 rounded-md"
-                            title="Xem / kiểm tra redirect"
+                            title="Kiểm tra lại redirect & M5"
                             aria-label="Redirect"
                           >
                             {tracingLinkIds.has(item.id) ? (
@@ -638,6 +738,109 @@ export function LinksTab({
               </tbody>
             </table>
           </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          {links.map((item) => {
+            const safeTarget = safeHttpUrl(item.target_url);
+            return (
+              <article
+                key={item.id}
+                className={`bg-white border rounded-xl p-4 flex flex-col gap-3 transition-colors ${
+                  selectedIds.has(item.id) ? 'border-teal-400 bg-teal-50/20' : 'border-slate-200 hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.has(item.id)}
+                      onChange={() => toggleSelectOne(item.id)}
+                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    />
+                    <span className="font-mono text-slate-700">{item.site_domain}</span>
+                  </label>
+                  {renderM5Badge(item.internal_check_status)}
+                </div>
+                <BannerThumb
+                  imageUrl={item.image_url}
+                  alt={item.image_alt || item.anchor_text}
+                  brandName={item.brand_name}
+                  className="w-full h-28"
+                />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <h4 className="text-sm font-semibold text-slate-900 truncate">
+                      {item.brand_name || item.target_domain}
+                    </h4>
+                    <span className="text-[11px] text-slate-500 whitespace-nowrap shrink-0">
+                      {PLACEMENT_LABELS[item.placement]}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                    <span>{CATEGORY_LABELS[item.category]}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{LINK_TYPE_LABELS[item.link_type]}</span>
+                    {item.image_size && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">{item.image_size}</span>
+                      </>
+                    )}
+                  </div>
+                  <div className="text-xs font-mono text-teal-800 truncate flex items-center gap-1 pt-0.5">
+                    {safeTarget ? (
+                      <a
+                        href={safeTarget}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="truncate hover:underline flex items-center gap-1"
+                        title={item.target_url}
+                      >
+                        <span className="truncate">{item.target_url}</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
+                    ) : (
+                      <span className="truncate">{item.target_url}</span>
+                    )}
+                  </div>
+                  <div className="pt-1">{renderInlineRedirect(item)}</div>
+                </div>
+                <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px]">
+                  <span className="text-slate-600">{USER_STATUS_LABELS[item.user_status]}</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={tracingLinkIds.has(item.id)}
+                      onClick={() => void handleTraceOne(item, true)}
+                      className="p-1.5 text-teal-700 hover:bg-teal-50 disabled:opacity-50 rounded-md"
+                      title="Chi tiết chuỗi redirect"
+                    >
+                      {tracingLinkIds.has(item.id) ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <GitBranch className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditor(item)}
+                      className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteLink(item.id)}
+                      className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
         </div>
       )}
 

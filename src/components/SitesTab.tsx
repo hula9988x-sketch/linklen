@@ -3,20 +3,29 @@ import {
   Code2,
   ExternalLink,
   Eye,
+  GitBranch,
   ListPlus,
   Loader2,
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api.ts';
-import type { ActiveScanJob, SiteRecord, SiteStatus } from '../types.ts';
+import type {
+  ActiveScanJob,
+  M5ConfigStatus,
+  QcStatus,
+  SiteRecord,
+  SiteStatus,
+} from '../types.ts';
 import {
   formatRelativeTime,
+  QC_STATUS_LABELS,
   SITE_STATUS_LABELS,
   safeHttpUrl,
 } from '../types.ts';
@@ -51,6 +60,15 @@ export function SitesTab({
 }: SitesTabProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [brandFilter, setBrandFilter] = useState<string>('all');
+  const [picFilter, setPicFilter] = useState<string>('all');
+  const [m5StatusFilter, setM5StatusFilter] = useState<string>('all');
+  const [qcStatusFilter, setQcStatusFilter] = useState<string>('all');
+
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [m5Config, setM5Config] = useState<M5ConfigStatus | null>(null);
+  const [syncingM5, setSyncingM5] = useState(false);
+  const [checkingM5, setCheckingM5] = useState(false);
 
   const [addOpen, setAddOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
@@ -65,24 +83,108 @@ export function SitesTab({
   const [bulkCheckWithAi, setBulkCheckWithAi] = useState(true);
   const [saving, setSaving] = useState(false);
   const [updatingStatusId, setUpdatingStatusId] = useState<number | null>(null);
+  const [updatingQcId, setUpdatingQcId] = useState<number | null>(null);
+  const [draftQcNotes, setDraftQcNotes] = useState<Record<number, string>>({});
 
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewInitialId, setReviewInitialId] = useState<number | undefined>(undefined);
   const [reviewSnapshotIds, setReviewSnapshotIds] = useState<number[]>([]);
 
+  useEffect(() => {
+    void api
+      .getM5Status()
+      .then((res) => setM5Config(res))
+      .catch(() => null);
+  }, []);
+
+  // Drop selected IDs that no longer exist
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(sites.map((s) => s.id));
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [sites]);
+
+  const brands = useMemo(
+    () =>
+      Array.from(
+        new Set(sites.map((s) => (s.m5_brand || '').trim()).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b)),
+    [sites]
+  );
+
+  const pics = useMemo(
+    () =>
+      Array.from(
+        new Set(sites.map((s) => (s.m5_pic || '').trim()).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b)),
+    [sites]
+  );
+
+  const m5Statuses = useMemo(
+    () =>
+      Array.from(
+        new Set(sites.map((s) => (s.m5_status || '').trim()).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b)),
+    [sites]
+  );
+
   const inactiveSites = sites.filter((s) => s.last_status === 'inactive');
   const errorSites = sites.filter((s) => s.last_status === 'error');
 
-  const filtered = sites.filter((s) => {
-    if (statusFilter !== 'all' && s.last_status !== statusFilter) return false;
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      s.domain.toLowerCase().includes(q) ||
-      s.name.toLowerCase().includes(q) ||
-      s.group_name.toLowerCase().includes(q)
-    );
-  });
+  const filtered = useMemo(() => {
+    return sites.filter((s) => {
+      if (statusFilter !== 'all' && s.last_status !== statusFilter) return false;
+      if (brandFilter !== 'all' && (s.m5_brand || '') !== brandFilter) return false;
+      if (picFilter !== 'all' && (s.m5_pic || '') !== picFilter) return false;
+      if (m5StatusFilter !== 'all' && (s.m5_status || '') !== m5StatusFilter) return false;
+      if (qcStatusFilter !== 'all' && (s.qc_status || 'pending') !== qcStatusFilter) return false;
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        s.domain.toLowerCase().includes(q) ||
+        s.name.toLowerCase().includes(q) ||
+        s.group_name.toLowerCase().includes(q) ||
+        (s.m5_brand || '').toLowerCase().includes(q) ||
+        (s.m5_pic || '').toLowerCase().includes(q) ||
+        (s.qc_note || '').toLowerCase().includes(q)
+      );
+    });
+  }, [sites, statusFilter, brandFilter, picFilter, m5StatusFilter, qcStatusFilter, search]);
+
+  const filteredSelected = filtered.filter((s) => selectedIds.has(s.id));
+  const allFilteredSelected = filtered.length > 0 && filteredSelected.length === filtered.length;
+  const targetBatchSites = selectedIds.size > 0
+    ? sites.filter((s) => selectedIds.has(s.id))
+    : filtered;
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const s of filtered) next.delete(s.id);
+      } else {
+        for (const s of filtered) next.add(s.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectOne = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const openInactiveReview = (siteId?: number, customIds?: number[]) => {
     const ids = customIds ?? inactiveSites.map((s) => s.id);
@@ -99,9 +201,50 @@ export function SitesTab({
     void onScanOne(site);
   };
 
-  const handleScanAll = () => {
-    if (sites.length === 0 || isAnyScanRunning) return;
-    void onScanAll(sites);
+  const handleScanTarget = () => {
+    if (targetBatchSites.length === 0 || isAnyScanRunning) return;
+    void onScanAll(targetBatchSites);
+  };
+
+  const handleSyncM5 = async () => {
+    setSyncingM5(true);
+    try {
+      const res = await api.syncM5SeoDomains({
+        brand: brandFilter !== 'all' ? brandFilter : undefined,
+        status: m5StatusFilter !== 'all' ? m5StatusFilter : undefined,
+        pic: picFilter !== 'all' ? picFilter : undefined,
+      });
+      onNotify(
+        `Đã đồng bộ ${res.synced} domain từ SEO M5 (${res.added} thêm mới, ${res.updated} cập nhật).`,
+        'success'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Đồng bộ SEO M5 thất bại', 'error');
+    } finally {
+      setSyncingM5(false);
+    }
+  };
+
+  const handleCheckM5Target = async () => {
+    const siteIds = targetBatchSites.map((s) => s.id);
+    if (siteIds.length === 0) return;
+    setCheckingM5(true);
+    try {
+      // First trace any unchecked redirects for these sites (which also auto-checks M5)
+      await api.traceLinksBatch({ siteIds, onlyUnchecked: true, limit: 80 }).catch(() => null);
+      // Then compare all latest links across target sites with m5-check API
+      const res = await api.checkLinksWithM5({ siteIds, scope: 'all' });
+      onNotify(
+        `Đã đối chiếu M5 cho ${res.checked} link: ${res.matched} Đúng, ${res.unmatched} Sai.`,
+        'success'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kiểm tra M5 thất bại', 'error');
+    } finally {
+      setCheckingM5(false);
+    }
   };
 
   const handleSaveSite = async (e: React.FormEvent) => {
@@ -121,7 +264,7 @@ export function SitesTab({
         await api.createSite({
           url: formUrl.trim(),
           name: formName.trim() || undefined,
-          group_name: formGroup.trim() || 'SEO/Pub',
+          group_name: formGroup.trim() || 'SEO M5',
           notes: formNotes.trim(),
         });
         onNotify(`Đã thêm website mới`, 'success');
@@ -184,11 +327,49 @@ export function SitesTab({
     }
   };
 
+  const handleQcStatusChange = async (siteId: number, qc_status: QcStatus) => {
+    setUpdatingQcId(siteId);
+    try {
+      await api.updateSiteQc(siteId, { qc_status });
+      onNotify(`Đã cập nhật QC status: ${QC_STATUS_LABELS[qc_status]}`, 'success');
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Cập nhật QC status thất bại', 'error');
+    } finally {
+      setUpdatingQcId(null);
+    }
+  };
+
+  const handleSaveQcNote = async (site: SiteRecord) => {
+    const draft = draftQcNotes[site.id];
+    if (draft === undefined || draft === (site.qc_note || '')) return;
+    setUpdatingQcId(site.id);
+    try {
+      await api.updateSiteQc(site.id, { qc_note: draft });
+      setDraftQcNotes((prev) => {
+        const next = { ...prev };
+        delete next[site.id];
+        return next;
+      });
+      await onRefresh();
+      onNotify(`Đã lưu QC note cho ${site.domain}`, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Lưu QC note thất bại', 'error');
+    } finally {
+      setUpdatingQcId(null);
+    }
+  };
+
   const handleDelete = async (site: SiteRecord) => {
     try {
       await api.deleteSite(site.id);
       onNotify(`Đã xóa ${site.domain} khỏi SQLite`, 'success');
       setReviewSnapshotIds((prev) => prev.filter((id) => id !== site.id));
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(site.id);
+        return next;
+      });
       await onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xóa thất bại', 'error');
@@ -204,97 +385,219 @@ export function SitesTab({
   };
 
   return (
-    <div className="space-y-5">
-      {/* Toolbar */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 flex-1">
-          <div className="relative flex-1 min-w-[200px] max-w-xs">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Tìm theo domain, tên site, nhóm..."
-              className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
-            />
-          </div>
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
-          >
-            <option value="all">Tất cả trạng thái ({sites.length})</option>
-            <option value="error">Bị lỗi ({errorSites.length})</option>
-            {inactiveSites.length > 0 && (
-              <option value="inactive">Inactive ({inactiveSites.length})</option>
-            )}
-            <option value="pending">Chưa quét</option>
-            <option value="ok">Hoàn tất</option>
-            <option value="blocked">Bị chặn / WAF</option>
-          </select>
+    <div className="space-y-4">
+      {/* Subtle config note when M5 env vars are not yet set */}
+      {m5Config && !m5Config.configured && (
+        <div className="px-4 py-2.5 rounded-xl border border-amber-200 bg-amber-50/70 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Chưa cấu hình biến môi trường server{' '}
+            <span className="font-mono font-semibold">{m5Config.missing.join(', ')}</span> để đồng bộ
+            và tự động đối chiếu domain M5. Vui lòng thêm trong{' '}
+            <span className="font-medium">Settings &gt; Secrets</span> hoặc file <span className="font-mono">.env</span>.
+          </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {inactiveSites.length > 0 && (
+      )}
+
+      {/* Filter & Actions Toolbar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 flex-1">
+            <div className="relative flex-1 min-w-[200px] max-w-xs">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Tìm domain, brand, PIC, QC note..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
+              />
+            </div>
+
+            <select
+              value={brandFilter}
+              onChange={(e) => setBrandFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">Mọi Brand</option>
+              {brands.map((b) => (
+                <option key={b} value={b}>
+                  Brand: {b}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={picFilter}
+              onChange={(e) => setPicFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">Mọi PIC</option>
+              {pics.map((p) => (
+                <option key={p} value={p}>
+                  PIC: {p}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={m5StatusFilter}
+              onChange={(e) => setM5StatusFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">Mọi status M5</option>
+              {m5Statuses.map((st) => (
+                <option key={st} value={st}>
+                  M5: {st}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">Mọi trạng thái quét ({sites.length})</option>
+              <option value="error">Bị lỗi ({errorSites.length})</option>
+              {inactiveSites.length > 0 && (
+                <option value="inactive">Inactive ({inactiveSites.length})</option>
+              )}
+              <option value="pending">Chưa quét</option>
+              <option value="ok">Hoàn tất</option>
+              <option value="blocked">Bị chặn / WAF</option>
+            </select>
+
+            <select
+              value={qcStatusFilter}
+              onChange={(e) => setQcStatusFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">Mọi QC Status</option>
+              {Object.entries(QC_STATUS_LABELS).map(([k, label]) => (
+                <option key={k} value={k}>
+                  QC: {label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => openInactiveReview()}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              onClick={() => void handleSyncM5()}
+              disabled={syncingM5}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title="Đồng bộ danh sách domain từ API /api/external/m5-seo-domains"
             >
-              <Eye className="w-3.5 h-3.5" />
-              Review Inactive ({inactiveSites.length})
+              {syncingM5 ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              {syncingM5 ? 'Đang đồng bộ...' : 'Đồng bộ SEO M5'}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setBulkOpen(true)}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <ListPlus className="w-3.5 h-3.5" />
-            Nhập nhiều site
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setFormUrl('');
-              setFormName('');
-              setFormGroup('SEO/Pub');
-              setFormNotes('');
-              setAddOpen(true);
-            }}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Thêm site
-          </button>
-          <button
-            type="button"
-            onClick={handleScanAll}
-            disabled={isAnyScanRunning || sites.length === 0}
-            className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            {isAnyScanRunning ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Play className="w-3.5 h-3.5" />
+
+            <button
+              type="button"
+              onClick={() => void handleCheckM5Target()}
+              disabled={checkingM5 || targetBatchSites.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title="Tự kiểm tra redirect & đối chiếu M5 cho các site đã chọn hoặc đang lọc"
+            >
+              {checkingM5 ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <GitBranch className="w-3.5 h-3.5" />
+              )}
+              {selectedIds.size > 0
+                ? `Check M5 (${selectedIds.size})`
+                : `Check M5 (${filtered.length})`}
+            </button>
+
+            {inactiveSites.length > 0 && (
+              <button
+                type="button"
+                onClick={() => openInactiveReview()}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Review ({inactiveSites.length})
+              </button>
             )}
-            {batchRunning && activeScanJob?.total
-              ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}...`
-              : isAnyScanRunning
-                ? 'Đang quét...'
-                : `Quét tất cả (${sites.length})`}
-          </button>
+
+            <button
+              type="button"
+              onClick={() => setBulkOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <ListPlus className="w-3.5 h-3.5" />
+              Nhập nhiều
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setFormUrl('');
+                setFormName('');
+                setFormGroup('SEO M5');
+                setFormNotes('');
+                setAddOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Thêm site
+            </button>
+
+            <button
+              type="button"
+              onClick={handleScanTarget}
+              disabled={isAnyScanRunning || targetBatchSites.length === 0}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              {isAnyScanRunning ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              {batchRunning && activeScanJob?.total
+                ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}...`
+                : selectedIds.size > 0
+                  ? `Quét đã chọn (${selectedIds.size})`
+                  : `Quét theo bộ lọc (${filtered.length})`}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-100">
+          <span className="tabular-nums">
+            Hiển thị <span className="font-mono font-medium text-slate-800">{filtered.length}</span> / {sites.length} site
+            {selectedIds.size > 0 && (
+              <>
+                {' · '}
+                <span className="font-medium text-teal-800">Đã chọn {selectedIds.size} site</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="ml-2 underline text-slate-500 hover:text-slate-800"
+                >
+                  Bỏ chọn
+                </button>
+              </>
+            )}
+          </span>
         </div>
       </div>
 
       {/* Sites Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {loading && sites.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500">Đang tải danh sách site...</div>
+          <div className="p-8 text-center text-xs text-slate-500">Đang tải danh sách SEO M5...</div>
         ) : filtered.length === 0 ? (
           <div className="p-10 text-center">
-            <p className="text-sm font-medium text-slate-800">Không có website nào phù hợp</p>
+            <p className="text-sm font-medium text-slate-800">Không có website nào phù hợp bộ lọc</p>
             <p className="text-xs text-slate-500 mt-1">
-              Thêm các site SEO/Pub của bạn để bắt đầu theo dõi banner và backlink.
+              Bấm &quot;Đồng bộ SEO M5&quot; để kéo toàn bộ domain từ API M5 hoặc thêm site thủ công.
             </p>
           </div>
         ) : (
@@ -302,53 +605,97 @@ export function SitesTab({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                  <th className="py-3 px-5">Website</th>
-                  <th className="py-3 px-4">Trạng thái</th>
-                  <th className="py-3 px-4 text-right">Banner</th>
-                  <th className="py-3 px-4 text-right">Backlink</th>
-                  <th className="py-3 px-4 text-right">Dofollow / No</th>
-                  <th className="py-3 px-4">Lần quét cuối</th>
-                  <th className="py-3 px-5 text-right">Thao tác</th>
+                  <th className="py-3 pl-4 pr-2 w-8">
+                    <input
+                      type="checkbox"
+                      aria-label="Chọn tất cả site đang hiển thị"
+                      checked={allFilteredSelected}
+                      onChange={toggleSelectAllFiltered}
+                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    />
+                  </th>
+                  <th className="py-3 px-3">Website / M5 Info</th>
+                  <th className="py-3 px-3">Trạng thái quét</th>
+                  <th className="py-3 px-3 text-right">Banner (Đúng / Sai)</th>
+                  <th className="py-3 px-3 text-right">Backlink (Đúng / Sai)</th>
+                  <th className="py-3 px-3">QC Status</th>
+                  <th className="py-3 px-3 min-w-[170px]">QC Note</th>
+                  <th className="py-3 px-3">Quét cuối</th>
+                  <th className="py-3 px-4 text-right">Thao tác</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {filtered.map((site) => {
                   const isScanning = scanningSiteIds.has(site.id);
                   const safeUrl = safeHttpUrl(site.url);
+                  const bannerTotal = site.banner_count ?? 0;
+                  const bannerOk = site.banner_ok_count ?? 0;
+                  const bannerFail = site.banner_fail_count ?? 0;
+                  const backlinkTotal = (site.backlink_count ?? 0) + (site.affiliate_count ?? 0);
+                  const backlinkOk = site.backlink_ok_count ?? 0;
+                  const backlinkFail = site.backlink_fail_count ?? 0;
+                  const qcStatus: QcStatus = site.qc_status || 'pending';
+                  const noteVal = draftQcNotes[site.id] ?? site.qc_note ?? '';
+
                   return (
-                    <tr key={site.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3.5 px-5 min-w-[220px]">
+                    <tr
+                      key={site.id}
+                      className={`transition-colors ${
+                        selectedIds.has(site.id) ? 'bg-teal-50/40' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
+                      <td className="py-3 pl-4 pr-2 align-top">
+                        <input
+                          type="checkbox"
+                          aria-label={`Chọn ${site.domain}`}
+                          checked={selectedIds.has(site.id)}
+                          onChange={() => toggleSelectOne(site.id)}
+                          className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                        />
+                      </td>
+                      <td className="py-3 px-3 min-w-[200px] align-top">
                         <div className="flex items-center gap-1.5 font-semibold text-slate-900">
-                          <span>{site.name}</span>
+                          <span className="truncate max-w-[190px]">{site.name}</span>
                           {safeUrl && (
                             <a
                               href={safeUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-slate-400 hover:text-teal-700"
+                              className="text-slate-400 hover:text-teal-700 shrink-0"
                               aria-label={`Mở ${site.domain}`}
                             >
                               <ExternalLink className="w-3 h-3" />
                             </a>
                           )}
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5">
+                        <div className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                           <span className="font-mono">{site.domain}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{site.group_name}</span>
+                          {site.m5_brand && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-slate-700 font-medium">{site.m5_brand}</span>
+                            </>
+                          )}
+                          {site.m5_pic && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>PIC: {site.m5_pic}</span>
+                            </>
+                          )}
+                          {site.m5_status && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-teal-800">{site.m5_status}</span>
+                            </>
+                          )}
                         </div>
                         {site.last_error && (
-                          <div className="text-[11px] text-red-600 mt-1 max-w-sm leading-snug">
+                          <div className="text-[11px] text-red-600 mt-1 max-w-xs leading-snug">
                             {site.last_error}
                           </div>
                         )}
-                        {site.last_status === 'inactive' && site.inactive_reason && !site.last_error && (
-                          <div className="text-[11px] text-amber-700 mt-1 max-w-sm leading-snug">
-                            {site.inactive_reason}
-                          </div>
-                        )}
                       </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap">
+                      <td className="py-3 px-3 whitespace-nowrap align-top">
                         <div className="flex items-center gap-1.5">
                           <select
                             aria-label={`Trạng thái ${site.domain}`}
@@ -376,7 +723,7 @@ export function SitesTab({
                               type="button"
                               onClick={() => openInactiveReview(site.id)}
                               className="p-1 text-amber-700 hover:bg-amber-50 rounded-md"
-                              title="Xem ảnh chụp & duyệt site"
+                              title="Xem ảnh chụp site"
                               aria-label="Xem ảnh chụp site"
                             >
                               <Camera className="w-3.5 h-3.5" />
@@ -389,32 +736,94 @@ export function SitesTab({
                           </div>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono tabular-nums">
+                      <td className="py-3 px-3 text-right whitespace-nowrap align-top">
                         <button
                           type="button"
                           onClick={() => onViewLinksForSite(site.id, 'banners')}
-                          className="text-slate-900 hover:text-teal-700 hover:underline font-medium"
+                          className="text-right hover:underline"
+                          title="Mở Banner & QC của site này"
                         >
-                          {site.banner_count ?? 0}
+                          <div className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {bannerTotal}
+                          </div>
+                          {bannerTotal > 0 && (
+                            <div className="text-[11px] font-mono tabular-nums mt-0.5">
+                              <span className="text-emerald-700 font-medium">{bannerOk} đúng</span>
+                              <span className="text-slate-300 mx-1">/</span>
+                              <span className={bannerFail > 0 ? 'text-red-600 font-semibold' : 'text-slate-400'}>
+                                {bannerFail} sai
+                              </span>
+                            </div>
+                          )}
                         </button>
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono tabular-nums">
+                      <td className="py-3 px-3 text-right whitespace-nowrap align-top">
                         <button
                           type="button"
                           onClick={() => onViewLinksForSite(site.id, 'backlinks')}
-                          className="text-slate-900 hover:text-teal-700 hover:underline font-medium"
+                          className="text-right hover:underline"
+                          title="Mở Backlink & Textlink của site này"
                         >
-                          {(site.backlink_count ?? 0) + (site.affiliate_count ?? 0)}
+                          <div className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {backlinkTotal}
+                          </div>
+                          {backlinkTotal > 0 && (
+                            <div className="text-[11px] font-mono tabular-nums mt-0.5">
+                              <span className="text-emerald-700 font-medium">{backlinkOk} đúng</span>
+                              <span className="text-slate-300 mx-1">/</span>
+                              <span className={backlinkFail > 0 ? 'text-red-600 font-semibold' : 'text-slate-400'}>
+                                {backlinkFail} sai
+                              </span>
+                            </div>
+                          )}
                         </button>
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                        {site.dofollow_count ?? 0} / {site.nofollow_count ?? 0}
+                      <td className="py-3 px-3 whitespace-nowrap align-top">
+                        <select
+                          aria-label={`QC Status ${site.domain}`}
+                          disabled={updatingQcId === site.id}
+                          value={qcStatus}
+                          onChange={(e) => void handleQcStatusChange(site.id, e.target.value as QcStatus)}
+                          className={`text-xs font-medium rounded-md border px-2 py-1 bg-white cursor-pointer focus:outline-none focus:ring-2 focus:ring-teal-600/20 disabled:opacity-50 ${
+                            qcStatus === 'pass'
+                              ? 'text-emerald-700 border-emerald-200 bg-emerald-50/40'
+                              : qcStatus === 'fail'
+                                ? 'text-red-700 border-red-200 bg-red-50/40'
+                                : qcStatus === 'check'
+                                  ? 'text-amber-800 border-amber-200 bg-amber-50/40'
+                                  : 'text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {Object.entries(QC_STATUS_LABELS).map(([k, label]) => (
+                            <option key={k} value={k}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
                       </td>
-                      <td className="py-3.5 px-4 text-slate-500 whitespace-nowrap tabular-nums">
+                      <td className="py-3 px-3 align-top">
+                        <input
+                          type="text"
+                          value={noteVal}
+                          disabled={updatingQcId === site.id}
+                          onChange={(e) =>
+                            setDraftQcNotes((prev) => ({ ...prev, [site.id]: e.target.value }))
+                          }
+                          onBlur={() => void handleSaveQcNote(site)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          placeholder="Ghi chú QC..."
+                          className="w-full min-w-[150px] px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-teal-600 disabled:opacity-50"
+                        />
+                      </td>
+                      <td className="py-3 px-3 text-slate-500 whitespace-nowrap tabular-nums align-top">
                         {formatRelativeTime(site.last_scanned_at)}
                       </td>
-                      <td className="py-3.5 px-5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td className="py-3 px-4 text-right whitespace-nowrap align-top">
+                        <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
                             disabled={isScanning || isAnyScanRunning}
@@ -433,7 +842,7 @@ export function SitesTab({
                             disabled={isAnyScanRunning}
                             onClick={() => onOpenHtmlForSite(site)}
                             className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 rounded-md transition-colors"
-                            title="Quét từ mã HTML (dùng khi site bật Cloudflare)"
+                            title="Quét từ mã HTML"
                             aria-label="Quét từ mã HTML"
                           >
                             <Code2 className="w-3.5 h-3.5" />
@@ -477,7 +886,7 @@ export function SitesTab({
           <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
               <h3 className="text-sm font-semibold text-slate-900">
-                {editingSite ? 'Cập nhật website' : 'Thêm website SEO/Pub'}
+                {editingSite ? 'Cập nhật website' : 'Thêm website SEO M5'}
               </h3>
               <button
                 type="button"
@@ -513,12 +922,12 @@ export function SitesTab({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Nhóm / Chủ đề</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Nhóm / Brand</label>
                 <input
                   type="text"
                   value={formGroup}
                   onChange={(e) => setFormGroup(e.target.value)}
-                  placeholder="SEO/Pub, Bóng đá, Tin tức..."
+                  placeholder="SEO M5, Bóng đá, Tin tức..."
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
                 />
               </div>
@@ -564,7 +973,7 @@ export function SitesTab({
         >
           <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
-              <h3 className="text-sm font-semibold text-slate-900">Nhập hàng loạt site SEO/Pub</h3>
+              <h3 className="text-sm font-semibold text-slate-900">Nhập hàng loạt site SEO M5</h3>
               <button
                 type="button"
                 onClick={() => setBulkOpen(false)}
@@ -639,7 +1048,7 @@ export function SitesTab({
         </div>
       )}
 
-      {/* Inactive Screenshot Review Modal */}
+      {/* Legacy Inactive Screenshot Review Modal */}
       {reviewOpen && (
         <InactiveReviewModal
           sites={reviewSnapshotIds

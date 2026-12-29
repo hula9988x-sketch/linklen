@@ -165,6 +165,29 @@ if (!linkCols.some((c) => c.name === 'internal_check_status')) {
 if (!linkCols.some((c) => c.name === 'redirect_checked_at')) {
   db.exec('ALTER TABLE extracted_links ADD COLUMN redirect_checked_at TEXT');
 }
+if (!linkCols.some((c) => c.name === 'm5_checked_at')) {
+  db.exec('ALTER TABLE extracted_links ADD COLUMN m5_checked_at TEXT');
+}
+
+// Safe migration for M5 SEO domain metadata & QC review fields on sites
+if (!siteCols.some((c) => c.name === 'm5_brand')) {
+  db.exec('ALTER TABLE sites ADD COLUMN m5_brand TEXT');
+}
+if (!siteCols.some((c) => c.name === 'm5_pic')) {
+  db.exec('ALTER TABLE sites ADD COLUMN m5_pic TEXT');
+}
+if (!siteCols.some((c) => c.name === 'm5_status')) {
+  db.exec('ALTER TABLE sites ADD COLUMN m5_status TEXT');
+}
+if (!siteCols.some((c) => c.name === 'm5_synced_at')) {
+  db.exec('ALTER TABLE sites ADD COLUMN m5_synced_at TEXT');
+}
+if (!siteCols.some((c) => c.name === 'qc_status')) {
+  db.exec("ALTER TABLE sites ADD COLUMN qc_status TEXT NOT NULL DEFAULT 'pending'");
+}
+if (!siteCols.some((c) => c.name === 'qc_note')) {
+  db.exec("ALTER TABLE sites ADD COLUMN qc_note TEXT NOT NULL DEFAULT ''");
+}
 
 // Seed the two example SEO/Pub domains mentioned by the user only when the table is empty
 // (zero fabricated scan results — status starts as 'pending' until the user runs a real scan).

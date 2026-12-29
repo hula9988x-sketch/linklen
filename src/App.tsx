@@ -31,7 +31,7 @@ const NAV_ITEMS: Array<{
   icon: typeof LayoutDashboard;
 }> = [
   { id: 'overview', label: 'Tổng quan', title: 'Tổng quan hệ thống', icon: LayoutDashboard },
-  { id: 'sites', label: 'Danh sách site', title: 'Quản lý site SEO/Pub', icon: Globe },
+  { id: 'sites', label: 'Danh Sách SEO M5', title: 'Danh Sách SEO M5', icon: Globe },
   { id: 'banners', label: 'Banner & QC', title: 'Link Banner & Quảng cáo', icon: ImageIcon },
   { id: 'backlinks', label: 'Backlink & Textlink', title: 'Backlink, Textlink & Affiliate', icon: Link2 },
   { id: 'history', label: 'Lịch sử quét', title: 'Lịch sử quét & Biến động', icon: History },
@@ -185,6 +185,10 @@ export default function App() {
 
       try {
         const res = await api.scanUrl(payload);
+        // Automatically trace redirects and check M5 right after scan (non-fatal)
+        await api
+          .traceLinksBatch({ siteId: res.siteId, onlyUnchecked: true, limit: 60 })
+          .catch(() => null);
         const via = res.aiProvider ? ` qua ${res.aiProvider.toUpperCase()}` : '';
         notify(
           `Đã quét ${label}${via}: ${res.bannersCount} banner, ${res.backlinksCount} backlink/textlink${res.note ? ` (${res.note})` : ''}`,
@@ -232,6 +236,9 @@ export default function App() {
 
       try {
         const res = await api.scanHtml(payload);
+        await api
+          .traceLinksBatch({ siteId: res.siteId, onlyUnchecked: true, limit: 60 })
+          .catch(() => null);
         const via = res.aiProvider ? ` qua ${res.aiProvider.toUpperCase()}` : '';
         notify(
           `Phân tích HTML ${label} hoàn tất${via}: ${res.bannersCount} banner, ${res.backlinksCount} backlink/textlink${res.note ? ` (${res.note})` : ''}`,
@@ -285,6 +292,9 @@ export default function App() {
 
         try {
           await api.scanUrl({ siteId: s.id, mode: 'auto' });
+          await api
+            .traceLinksBatch({ siteId: s.id, onlyUnchecked: true, limit: 60 })
+            .catch(() => null);
           okCount++;
         } catch {
           failCount++;
@@ -539,6 +549,7 @@ export default function App() {
           {activeTab === 'overview' && (
             <OverviewTab
               data={overview}
+              sites={sites}
               loading={loading}
               isAnyScanRunning={isAnyScanRunning}
               activeScanJob={activeScanJob}
@@ -546,6 +557,7 @@ export default function App() {
               onNavigateTab={handleNavigate}
               onOpenHtmlScan={() => openScanModal('html')}
               onQuickScan={runUrlScan}
+              onScanSites={runScanAllSites}
             />
           )}
 
@@ -571,12 +583,21 @@ export default function App() {
               sites={sites}
               initialSiteFilter={linksSiteFilter}
               refreshSignal={refreshSignal}
+              isAnyScanRunning={isAnyScanRunning}
+              onScanSites={runScanAllSites}
+              onRefreshGlobal={loadData}
               onNotify={notify}
             />
           )}
 
           {activeTab === 'history' && (
-            <HistoryTab refreshSignal={refreshSignal} onNotify={notify} />
+            <HistoryTab
+              sites={sites}
+              refreshSignal={refreshSignal}
+              isAnyScanRunning={isAnyScanRunning}
+              onScanSites={runScanAllSites}
+              onNotify={notify}
+            />
           )}
         </main>
       </div>
