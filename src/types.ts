@@ -24,10 +24,48 @@ export type UserLinkStatus = 'active' | 'verified' | 'check' | 'removed';
 export type QcStatus = 'pending' | 'pass' | 'fail' | 'check';
 export type M5MatchStatus = 'pending' | 'internal' | 'external';
 
+export type SettingSource = 'ui' | 'env' | 'default' | 'unset';
+
 export interface M5ConfigStatus {
   configured: boolean;
   missing: string[];
   baseHost: string | null;
+  baseUrlSource?: SettingSource;
+}
+
+export interface EditableSettingItem {
+  key: string;
+  label: string;
+  description: string;
+  group: 'M5 API' | 'Hệ thống';
+  type: 'url' | 'number' | 'text';
+  placeholder: string;
+  defaultValue: string;
+  min?: number;
+  max?: number;
+  value: string;
+  overrideValue: string | null;
+  hasEnvFallback: boolean;
+  source: SettingSource;
+  updatedAt: string | null;
+}
+
+export interface ServerEnvItem {
+  key: string;
+  label: string;
+  description: string;
+  group: 'M5 API' | 'AI Providers' | 'Runtime';
+  kind: 'secret' | 'model' | 'runtime';
+  configured: boolean;
+  keyCount?: number;
+  activeEnvNames: string[];
+  valuePreview: string | null;
+}
+
+export interface SettingsResponse {
+  editable: EditableSettingItem[];
+  serverEnv: ServerEnvItem[];
+  envTemplate: string;
 }
 
 export interface SiteRecord {

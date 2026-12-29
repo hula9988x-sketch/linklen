@@ -1,9 +1,11 @@
+import { getEffectiveM5BaseUrl, getEffectiveM5TimeoutMs, type SettingSource } from './settings.ts';
 import { assertSafePublicUrl } from './ssrf.ts';
 
 export interface M5ConfigStatus {
   configured: boolean;
   missing: string[];
   baseHost: string | null;
+  baseUrlSource: SettingSource;
 }
 
 export interface M5SeoDomainRecord {
@@ -21,19 +23,24 @@ export interface M5DomainCheckItem {
   matched: boolean;
 }
 
-const REQUEST_TIMEOUT_MS = 15_000;
-
-function readM5Config(): { baseUrl: string; apiKey: string; missing: string[] } {
-  const baseUrl = (process.env.M5_API_BASE_URL || '').trim().replace(/\/+$/, '');
+function readM5Config(): {
+  baseUrl: string;
+  baseUrlSource: SettingSource;
+  apiKey: string;
+  timeoutMs: number;
+  missing: string[];
+} {
+  const { baseUrl, source: baseUrlSource } = getEffectiveM5BaseUrl();
   const apiKey = (process.env.M5_CHECK_API_KEY || '').trim();
+  const timeoutMs = getEffectiveM5TimeoutMs();
   const missing: string[] = [];
   if (!baseUrl) missing.push('M5_API_BASE_URL');
   if (!apiKey) missing.push('M5_CHECK_API_KEY');
-  return { baseUrl, apiKey, missing };
+  return { baseUrl, baseUrlSource, apiKey, timeoutMs, missing };
 }
 
 export function getM5ConfigStatus(): M5ConfigStatus {
-  const { baseUrl, missing } = readM5Config();
+  const { baseUrl, baseUrlSource, missing } = readM5Config();
   let baseHost: string | null = null;
   if (baseUrl) {
     try {
@@ -46,6 +53,7 @@ export function getM5ConfigStatus(): M5ConfigStatus {
     configured: missing.length === 0,
     missing,
     baseHost,
+    baseUrlSource,
   };
 }
 
@@ -68,10 +76,10 @@ export function normalizeBareDomain(raw: string | null | undefined): string {
 }
 
 async function m5FetchJson(pathname: string, init?: { method?: 'GET' | 'POST'; body?: unknown }): Promise<unknown> {
-  const { baseUrl, apiKey, missing } = readM5Config();
+  const { baseUrl, apiKey, timeoutMs, missing } = readM5Config();
   if (missing.length > 0) {
     throw new Error(
-      `Chưa cấu hình biến môi trường ${missing.join(', ')} trên server (Settings > Secrets hoặc file .env).`
+      `Chưa cấu hình ${missing.join(', ')} (đặt M5_API_BASE_URL ở màn hình Cài đặt và M5_CHECK_API_KEY trong file .env hoặc Settings > Secrets trên server).`
     );
   }
 
@@ -79,7 +87,7 @@ async function m5FetchJson(pathname: string, init?: { method?: 'GET' | 'POST'; b
   const safeUrl = await assertSafePublicUrl(target);
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(safeUrl.toString(), {
@@ -112,7 +120,7 @@ async function m5FetchJson(pathname: string, init?: { method?: 'GET' | 'POST'; b
     return parsed;
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('Quá thời gian chờ phản hồi từ API M5 (15s)');
+      throw new Error(`Quá thời gian chờ phản hồi từ API M5 (${Math.round(timeoutMs / 1000)}s)`);
     }
     throw err;
   } finally {

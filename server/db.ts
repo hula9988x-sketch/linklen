@@ -122,6 +122,12 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_ai_usage_provider ON ai_usage_logs(provider, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 // Safe migration for existing SQLite databases created before multi-provider AI tracking

@@ -11,6 +11,7 @@ import {
   Loader2,
   Menu,
   ScanSearch,
+  Settings,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -19,10 +20,11 @@ import { HistoryTab } from './components/HistoryTab.tsx';
 import { LinksTab } from './components/LinksTab.tsx';
 import { OverviewTab } from './components/OverviewTab.tsx';
 import { ScanModal } from './components/ScanModal.tsx';
+import { SettingsTab } from './components/SettingsTab.tsx';
 import { SitesTab } from './components/SitesTab.tsx';
 import type { ActiveScanJob, AiStrategy, OverviewResponse, SiteRecord } from './types.ts';
 
-type ActiveTab = 'overview' | 'sites' | 'banners' | 'backlinks' | 'history';
+type ActiveTab = 'overview' | 'sites' | 'banners' | 'backlinks' | 'history' | 'settings';
 
 const NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -35,6 +37,7 @@ const NAV_ITEMS: Array<{
   { id: 'banners', label: 'Banner & QC', title: 'Link Banner & Quảng cáo', icon: ImageIcon },
   { id: 'backlinks', label: 'Backlink & Textlink', title: 'Backlink, Textlink & Affiliate', icon: Link2 },
   { id: 'history', label: 'Lịch sử quét', title: 'Lịch sử quét & Biến động', icon: History },
+  { id: 'settings', label: 'Cài đặt', title: 'Cài đặt & Biến môi trường', icon: Settings },
 ];
 
 export default function App() {
@@ -573,6 +576,7 @@ export default function App() {
               onRefresh={loadData}
               onOpenHtmlForSite={(site) => openScanModal('html', site)}
               onViewLinksForSite={(siteId, mode) => handleNavigate(mode, siteId)}
+              onOpenSettings={() => handleNavigate('settings')}
               onNotify={notify}
             />
           )}
@@ -599,6 +603,8 @@ export default function App() {
               onNotify={notify}
             />
           )}
+
+          {activeTab === 'settings' && <SettingsTab onNotify={notify} />}
         </main>
       </div>
 

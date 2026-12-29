@@ -32,6 +32,12 @@ import { dismissFirstVisitPopups } from './server/popup.ts';
 import { traceRedirects } from './server/redirect.ts';
 import { resolveReviveZones } from './server/revive.ts';
 import { captureSiteScreenshot, resolveSafeScreenshotPath } from './server/screenshot.ts';
+import {
+  getEffectiveDefaultScanGroup,
+  listSettingsPayload,
+  resetNonSecretSetting,
+  updateNonSecretSettings,
+} from './server/settings.ts';
 import { assertSafePublicUrl, fetchPublicHtml } from './server/ssrf.ts';
 
 const app = express();
@@ -121,6 +127,10 @@ const M5CheckLinksSchema = z.object({
   siteIds: z.array(z.number().int().positive()).max(100).optional(),
   linkIds: z.array(z.number().int().positive()).max(500).optional(),
   scope: z.enum(['all', 'banners', 'backlinks']).optional().default('all'),
+});
+
+const SettingsUpdateSchema = z.object({
+  values: z.record(z.string().max(100), z.string().max(600)),
 });
 
 const TraceBatchSchema = z.object({
@@ -214,7 +224,7 @@ function getOrCreateSite(params: {
 
   const now = new Date().toISOString();
   const displayName = (params.name || '').trim() || normalized.domain;
-  const groupName = (params.group_name || '').trim() || 'SEO/Pub';
+  const groupName = (params.group_name || '').trim() || getEffectiveDefaultScanGroup();
   const result = db
     .prepare(
       `INSERT INTO sites (domain, url, name, group_name, notes, last_status, created_at)
@@ -662,7 +672,72 @@ app.patch('/api/sites/:id/qc', (req, res) => {
   return res.json({ site: updated });
 });
 
-// 2b3. External M5 API status, SEO domain sync & link verification
+// 2b3. Settings screen APIs (non-secret overrides in SQLite; secrets remain read-only server env)
+app.get('/api/settings', (_req, res) => {
+  res.json(listSettingsPayload());
+});
+
+app.patch('/api/settings', async (req, res) => {
+  const parsed = SettingsUpdateSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Dữ liệu cấu hình không hợp lệ' });
+  }
+  try {
+    const { updatedKeys } = await updateNonSecretSettings(parsed.data.values);
+    return res.json({
+      ok: true,
+      updatedKeys,
+      settings: listSettingsPayload(),
+      m5Status: getM5ConfigStatus(),
+    });
+  } catch (err) {
+    return res.status(400).json({
+      error: err instanceof Error ? err.message : 'Không thể lưu cấu hình',
+    });
+  }
+});
+
+app.delete('/api/settings/:key', (req, res) => {
+  const key = String(req.params.key || '').trim();
+  const ok = resetNonSecretSetting(key);
+  if (!ok) {
+    return res.status(400).json({ error: 'Không thể đặt lại biến này' });
+  }
+  return res.json({
+    ok: true,
+    settings: listSettingsPayload(),
+    m5Status: getM5ConfigStatus(),
+  });
+});
+
+app.post('/api/settings/test-m5', async (_req, res) => {
+  const status = getM5ConfigStatus();
+  if (!status.configured) {
+    return res.status(400).json({
+      ok: false,
+      error: `Chưa đủ cấu hình: thiếu ${status.missing.join(', ')}.`,
+      missing: status.missing,
+    });
+  }
+  const started = Date.now();
+  try {
+    const domains = await fetchM5SeoDomains();
+    return res.json({
+      ok: true,
+      count: domains.length,
+      latencyMs: Date.now() - started,
+      baseHost: status.baseHost,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Kết nối API M5 thất bại',
+      latencyMs: Date.now() - started,
+    });
+  }
+});
+
+// 2b4. External M5 API status, SEO domain sync & link verification
 app.get('/api/m5/status', (_req, res) => {
   res.json(getM5ConfigStatus());
 });

@@ -42,6 +42,7 @@ interface SitesTabProps {
   onRefresh: () => Promise<void>;
   onOpenHtmlForSite: (site: SiteRecord) => void;
   onViewLinksForSite: (siteId: number, mode: 'banners' | 'backlinks') => void;
+  onOpenSettings?: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -56,6 +57,7 @@ export function SitesTab({
   onRefresh,
   onOpenHtmlForSite,
   onViewLinksForSite,
+  onOpenSettings,
   onNotify,
 }: SitesTabProps) {
   const [search, setSearch] = useState('');
@@ -390,11 +392,21 @@ export function SitesTab({
       {m5Config && !m5Config.configured && (
         <div className="px-4 py-2.5 rounded-xl border border-amber-200 bg-amber-50/70 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
           <span>
-            Chưa cấu hình biến môi trường server{' '}
+            Chưa cấu hình{' '}
             <span className="font-mono font-semibold">{m5Config.missing.join(', ')}</span> để đồng bộ
-            và tự động đối chiếu domain M5. Vui lòng thêm trong{' '}
+            và tự động đối chiếu domain M5. Đặt <span className="font-mono">M5_API_BASE_URL</span> trong{' '}
+            <span className="font-medium">Cài đặt</span> và <span className="font-mono">M5_CHECK_API_KEY</span> trong{' '}
             <span className="font-medium">Settings &gt; Secrets</span> hoặc file <span className="font-mono">.env</span>.
           </span>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="px-2.5 py-1 text-[11px] font-medium text-amber-950 bg-white border border-amber-300 hover:bg-amber-100 rounded-md transition-colors whitespace-nowrap"
+            >
+              Mở Cài đặt
+            </button>
+          )}
         </div>
       )}
 

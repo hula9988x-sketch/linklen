@@ -105,6 +105,35 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getM5Status: () => requestJson<import('./types.ts').M5ConfigStatus>('/api/m5/status'),
+  getSettings: () => requestJson<import('./types.ts').SettingsResponse>('/api/settings'),
+  updateSettings: (values: Record<string, string>) =>
+    requestJson<{
+      ok: boolean;
+      updatedKeys: string[];
+      settings: import('./types.ts').SettingsResponse;
+      m5Status: import('./types.ts').M5ConfigStatus;
+    }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ values }),
+    }),
+  resetSetting: (key: string) =>
+    requestJson<{
+      ok: boolean;
+      settings: import('./types.ts').SettingsResponse;
+      m5Status: import('./types.ts').M5ConfigStatus;
+    }>(`/api/settings/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    }),
+  testM5Connection: () =>
+    requestJson<{
+      ok: boolean;
+      count?: number;
+      latencyMs?: number;
+      baseHost?: string | null;
+      error?: string;
+    }>('/api/settings/test-m5', {
+      method: 'POST',
+    }),
   syncM5SeoDomains: (payload?: { brand?: string; status?: string; pic?: string }) =>
     requestJson<{
       ok: boolean;
