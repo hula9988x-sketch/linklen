@@ -212,6 +212,7 @@ const M5SyncSchema = z.object({
   brand: z.string().max(100).optional(),
   status: z.string().max(100).optional(),
   pic: z.string().max(100).optional(),
+  replaceAll: z.boolean().optional(),
 });
 
 const M5CheckLinksSchema = z.object({
@@ -1290,6 +1291,12 @@ app.post('/api/m5/sync-seo-domains', async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: 'Bộ lọc đồng bộ M5 không hợp lệ' });
   }
+  const replaceAll = parsed.data.replaceAll === true;
+  if (replaceAll && req.auth?.user.role !== 'admin') {
+    return res.status(403).json({
+      error: 'Chỉ Admin mới có quyền xóa toàn bộ và đồng bộ lại danh sách SEO M5.',
+    });
+  }
   const status = getM5ConfigStatus();
   if (!status.configured) {
     return res.status(503).json({
@@ -1300,14 +1307,23 @@ app.post('/api/m5/sync-seo-domains', async (req, res) => {
 
   try {
     const records = await fetchM5SeoDomains({
-      brand: parsed.data.brand,
-      status: parsed.data.status,
-      pic: parsed.data.pic,
+      brand: replaceAll ? undefined : parsed.data.brand,
+      status: replaceAll ? undefined : parsed.data.status,
+      pic: replaceAll ? undefined : parsed.data.pic,
     });
+
+    if (replaceAll && records.length === 0) {
+      return res.status(409).json({
+        error:
+          'API M5 trả về 0 domain nên hệ thống giữ nguyên dữ liệu hiện có để tránh xóa nhầm. Vui lòng kiểm tra lại cấu hình M5.',
+      });
+    }
 
     const now = new Date().toISOString();
     let added = 0;
     let updated = 0;
+    let deleted = 0;
+    let oldScreenshotPaths: string[] = [];
 
     const findStmt = db.prepare('SELECT id, name, group_name, notes FROM sites WHERE domain = ?');
     const insertStmt = db.prepare(
@@ -1321,6 +1337,45 @@ app.post('/api/m5/sync-seo-domains', async (req, res) => {
     );
 
     const runSync = db.transaction(() => {
+      if (replaceAll) {
+        const shots = db
+          .prepare('SELECT screenshot_path FROM sites WHERE screenshot_path IS NOT NULL')
+          .all() as Array<{ screenshot_path: string }>;
+        oldScreenshotPaths = shots.map((r) => r.screenshot_path);
+        const delInfo = db.prepare('DELETE FROM sites').run();
+        deleted = delInfo.changes;
+
+        const seenDomains = new Set<string>();
+        for (const rec of records) {
+          let normalizedUrl = rec.url;
+          let normalizedDomain = rec.domain;
+          try {
+            const norm = normalizeDomain(rec.url);
+            normalizedUrl = norm.url;
+            normalizedDomain = norm.domain;
+          } catch {
+            // keep fallback
+          }
+          if (seenDomains.has(normalizedDomain)) continue;
+          seenDomains.add(normalizedDomain);
+          const groupName = rec.brand || 'SEO M5';
+          insertStmt.run(
+            normalizedDomain,
+            normalizedUrl,
+            rec.name || normalizedDomain,
+            groupName,
+            rec.notes || '',
+            rec.brand || null,
+            rec.pic || null,
+            rec.status || null,
+            now,
+            now
+          );
+          added++;
+        }
+        return;
+      }
+
       for (const rec of records) {
         let normalizedUrl = rec.url;
         let normalizedDomain = rec.domain;
@@ -1367,11 +1422,22 @@ app.post('/api/m5/sync-seo-domains', async (req, res) => {
     });
     runSync();
 
+    if (replaceAll && oldScreenshotPaths.length > 0) {
+      for (const rawPath of oldScreenshotPaths) {
+        const safePath = resolveSafeScreenshotPath(rawPath);
+        if (safePath && fs.existsSync(safePath)) {
+          fs.unlink(safePath, () => {});
+        }
+      }
+    }
+
     return res.json({
       ok: true,
       synced: records.length,
       added,
       updated,
+      deleted,
+      replaceAll,
       syncedAt: now,
     });
   } catch (err) {

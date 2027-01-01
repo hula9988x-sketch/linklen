@@ -12,6 +12,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   X,
@@ -79,6 +80,8 @@ export function SitesTab({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [m5Config, setM5Config] = useState<M5ConfigStatus | null>(null);
   const [syncingM5, setSyncingM5] = useState(false);
+  const [replacingM5, setReplacingM5] = useState(false);
+  const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [checkingM5, setCheckingM5] = useState(false);
 
   const [addOpen, setAddOpen] = useState(false);
@@ -249,6 +252,30 @@ export function SitesTab({
       onNotify(err instanceof Error ? err.message : 'Đồng bộ SEO M5 thất bại', 'error');
     } finally {
       setSyncingM5(false);
+    }
+  };
+
+  const handleReplaceAllM5 = async () => {
+    setReplacingM5(true);
+    try {
+      const res = await api.syncM5SeoDomains({ replaceAll: true });
+      setConfirmReplaceOpen(false);
+      setSelectedIds(new Set());
+      setDraftQcNotes({});
+      setReviewSnapshotIds([]);
+      setPage(1);
+      onNotify(
+        `Đã xóa ${res.deleted ?? 0} site cũ và đồng bộ lại ${res.added} domain mới từ SEO M5.`,
+        'success'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Xóa toàn bộ và đồng bộ lại thất bại',
+        'error'
+      );
+    } finally {
+      setReplacingM5(false);
     }
   };
 
@@ -538,7 +565,7 @@ export function SitesTab({
               <button
                 type="button"
                 onClick={() => void handleSyncM5()}
-                disabled={syncingM5}
+                disabled={syncingM5 || replacingM5}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 title="Đồng bộ danh sách domain từ API /api/external/m5-seo-domains"
               >
@@ -549,6 +576,23 @@ export function SitesTab({
                 )}
                 {syncingM5 ? 'Đang đồng bộ...' : 'Đồng bộ SEO M5'}
               </button>
+
+              {canDelete && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmReplaceOpen(true)}
+                  disabled={syncingM5 || replacingM5 || isAnyScanRunning}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  title="Xóa toàn bộ danh sách site hiện tại và đồng bộ lại mới hoàn toàn từ M5 SEO API"
+                >
+                  {replacingM5 ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  )}
+                  {replacingM5 ? 'Đang xóa & đồng bộ...' : 'Xóa & đồng bộ lại'}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -974,6 +1018,62 @@ export function SitesTab({
           </div>
         )}
       </div>
+
+      {/* Confirm Delete All & Resync Modal */}
+      {confirmReplaceOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Xóa toàn bộ & đồng bộ lại từ M5
+              </h3>
+              <button
+                type="button"
+                disabled={replacingM5}
+                onClick={() => setConfirmReplaceOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-40 rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-600 leading-relaxed">
+              <p>
+                Thao tác này sẽ xóa toàn bộ{' '}
+                <span className="font-mono font-semibold text-slate-900">{sites.length}</span>{' '}
+                website hiện có cùng lịch sử quét, banner/backlink đã trích xuất và ảnh chụp, sau
+                đó đồng bộ lại danh sách đầy đủ từ M5 SEO API (không áp dụng bộ lọc hiện tại).
+              </p>
+              <p className="text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                Hệ thống sẽ tải dữ liệu mới từ M5 trước; chỉ khi API trả về danh sách hợp lệ mới
+                tiến hành xóa dữ liệu cũ.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 px-5 py-3.5 bg-slate-50 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={replacingM5}
+                onClick={() => setConfirmReplaceOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-200/70 disabled:opacity-50 rounded-lg"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={replacingM5}
+                onClick={() => void handleReplaceAllM5()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg"
+              >
+                {replacingM5 && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {replacingM5 ? 'Đang xóa & đồng bộ...' : 'Xóa & đồng bộ lại'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add / Edit Site Modal */}
       {(addOpen || editingSite) && (

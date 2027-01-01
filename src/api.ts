@@ -302,12 +302,19 @@ export const api = {
     }>('/api/settings/test-m5', {
       method: 'POST',
     }),
-  syncM5SeoDomains: (payload?: { brand?: string; status?: string; pic?: string }) =>
+  syncM5SeoDomains: (payload?: {
+    brand?: string;
+    status?: string;
+    pic?: string;
+    replaceAll?: boolean;
+  }) =>
     requestJson<{
       ok: boolean;
       synced: number;
       added: number;
       updated: number;
+      deleted?: number;
+      replaceAll?: boolean;
       syncedAt: string;
     }>('/api/m5/sync-seo-domains', {
       method: 'POST',
