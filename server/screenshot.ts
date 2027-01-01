@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
+import type { Browser } from 'playwright-core';
 import { SCREENSHOTS_DIR } from './db.ts';
 import { assertSafePublicUrl } from './ssrf.ts';
 
@@ -85,8 +85,9 @@ export async function captureSiteScreenshot(params: {
   }
 
   await acquireSlot();
-  let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+  let browser: Browser | null = null;
   try {
+    const { chromium } = await import('playwright-core');
     browser = await chromium.launch({
       executablePath,
       headless: true,

@@ -1,4 +1,10 @@
-import { getEffectiveM5BaseUrl, getEffectiveM5TimeoutMs, type SettingSource } from './settings.ts';
+import {
+  getEffectiveM5BaseUrl,
+  getEffectiveM5CheckPath,
+  getEffectiveM5SeoDomainsPath,
+  getEffectiveM5TimeoutMs,
+  type SettingSource,
+} from './settings.ts';
 import { assertSafePublicUrl } from './ssrf.ts';
 
 export interface M5ConfigStatus {
@@ -75,6 +81,40 @@ export function normalizeBareDomain(raw: string | null | undefined): string {
   }
 }
 
+function buildM5TargetUrl(baseUrl: string, pathname: string): string {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, '');
+  const cleanPath = pathname.startsWith('/') ? pathname : `/${pathname}`;
+  const pathOnly = cleanPath.split('?')[0].replace(/\/+$/, '');
+
+  // Avoid doubling the endpoint path when a user pastes the full URL into M5_API_BASE_URL
+  let normalizedBase = cleanBase;
+  for (const suffix of [
+    pathOnly,
+    '/api/external/m5-seo-domains',
+    '/api/external/m5-check',
+  ]) {
+    if (suffix && normalizedBase.toLowerCase().endsWith(suffix.toLowerCase())) {
+      normalizedBase = normalizedBase.slice(0, -suffix.length).replace(/\/+$/, '');
+      break;
+    }
+  }
+  return `${normalizedBase}${cleanPath}`;
+}
+
+function summarizeBodySnippet(text: string): string {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  if (!compact) return '';
+  return compact.length > 160 ? `${compact.slice(0, 160)}...` : compact;
+}
+
+function formatNetworkError(err: unknown): string {
+  if (!(err instanceof Error)) return 'lỗi kết nối';
+  const cause = (err as Error & { cause?: { code?: string; message?: string } }).cause;
+  const code = cause?.code ? ` [${cause.code}]` : '';
+  const detail = cause?.message && cause.message !== err.message ? ` — ${cause.message}` : '';
+  return `${err.message}${code}${detail}`;
+}
+
 async function m5FetchJson(pathname: string, init?: { method?: 'GET' | 'POST'; body?: unknown }): Promise<unknown> {
   const { baseUrl, apiKey, timeoutMs, missing } = readM5Config();
   if (missing.length > 0) {
@@ -83,46 +123,119 @@ async function m5FetchJson(pathname: string, init?: { method?: 'GET' | 'POST'; b
     );
   }
 
-  const target = `${baseUrl}${pathname}`;
-  const safeUrl = await assertSafePublicUrl(target);
+  let currentUrl = buildM5TargetUrl(baseUrl, pathname);
+  let currentMethod = init?.method || 'GET';
+  let currentBody = init?.body;
+  const initialHost = (() => {
+    try {
+      return new URL(currentUrl).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  })();
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(safeUrl.toString(), {
-      method: init?.method || 'GET',
-      signal: controller.signal,
-      headers: {
-        'x-api-key': apiKey,
-        Accept: 'application/json',
-        ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
-      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
-    });
+    for (let hop = 0; hop <= 5; hop++) {
+      const safeUrl = await assertSafePublicUrl(currentUrl);
+      const sameHost = safeUrl.hostname.toLowerCase() === initialHost;
 
-    const text = await response.text();
-    let parsed: unknown = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {
-      parsed = null;
+      const response = await fetch(safeUrl.toString(), {
+        method: currentMethod,
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          ...(sameHost ? { 'x-api-key': apiKey } : {}),
+          Accept: 'application/json',
+          'User-Agent': 'LinkLens/1.0',
+          ...(currentBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: currentBody !== undefined ? JSON.stringify(currentBody) : undefined,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new Error(`API M5 trả redirect HTTP ${response.status} nhưng không có header Location tại ${safeUrl.origin}${safeUrl.pathname}`);
+        }
+        if (hop === 5) {
+          throw new Error(`API M5 chuyển hướng quá nhiều lần (>5) từ ${safeUrl.origin}${safeUrl.pathname}`);
+        }
+        currentUrl = new URL(location, safeUrl).toString();
+        if (response.status === 303 || ((response.status === 301 || response.status === 302) && currentMethod === 'POST')) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+        }
+        continue;
+      }
+
+      const text = await response.text();
+      let parsed: unknown = null;
+      let isJson = false;
+      try {
+        if (text) {
+          parsed = JSON.parse(text);
+          isJson = true;
+        } else {
+          isJson = true;
+        }
+      } catch {
+        parsed = null;
+        isJson = false;
+      }
+
+      const endpointLabel = `${safeUrl.origin}${safeUrl.pathname}`;
+
+      if (!response.ok) {
+        const serverMsg =
+          parsed &&
+          typeof parsed === 'object' &&
+          'error' in parsed &&
+          typeof (parsed as { error?: unknown }).error === 'string'
+            ? (parsed as { error: string }).error
+            : parsed &&
+                typeof parsed === 'object' &&
+                'message' in parsed &&
+                typeof (parsed as { message?: unknown }).message === 'string'
+              ? (parsed as { message: string }).message
+              : summarizeBodySnippet(text);
+
+        const hint =
+          response.status === 401 || response.status === 403
+            ? ' — kiểm tra M5_CHECK_API_KEY, whitelist IP hoặc WAF/Cloudflare.'
+            : response.status === 404
+              ? ' — kiểm tra M5_API_BASE_URL và M5_SEO_DOMAINS_PATH trong Cài đặt.'
+              : '';
+
+        throw new Error(
+          `API M5 trả lỗi HTTP ${response.status} tại ${endpointLabel}${serverMsg ? `: ${serverMsg}` : ''}${hint}`
+        );
+      }
+
+      if (!isJson) {
+        const snippet = summarizeBodySnippet(text);
+        throw new Error(
+          `API M5 tại ${endpointLabel} trả về dữ liệu không phải JSON (có thể là trang đăng nhập/WAF): ${snippet}`
+        );
+      }
+
+      return parsed;
     }
 
-    if (!response.ok) {
-      const serverMsg =
-        parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
-          ? (parsed as { error: string }).error
-          : `HTTP ${response.status}`;
-      throw new Error(`API M5 trả lỗi (${serverMsg})`);
-    }
-
-    return parsed;
+    throw new Error('API M5 chuyển hướng quá giới hạn cho phép');
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error(`Quá thời gian chờ phản hồi từ API M5 (${Math.round(timeoutMs / 1000)}s)`);
     }
-    throw err;
+    if (err instanceof Error && err.message.startsWith('API M5')) {
+      throw err;
+    }
+    if (err instanceof Error && (err.message.includes('nội bộ') || err.message.includes('loopback') || err.message.includes('phân giải'))) {
+      throw new Error(`${err.message} (kiểm tra M5_API_BASE_URL: ${currentUrl})`);
+    }
+    throw new Error(`Không kết nối được API M5 (${currentUrl}): ${formatNetworkError(err)}`);
   } finally {
     clearTimeout(timer);
   }
@@ -157,7 +270,8 @@ export async function fetchM5SeoDomains(filters?: {
   if (filters?.pic?.trim()) qs.set('pic', filters.pic.trim());
   const query = qs.toString() ? `?${qs.toString()}` : '';
 
-  const payload = await m5FetchJson(`/api/external/m5-seo-domains${query}`, { method: 'GET' });
+  const seoPath = getEffectiveM5SeoDomainsPath();
+  const payload = await m5FetchJson(`${seoPath}${query}`, { method: 'GET' });
   const rawList = extractArray(payload);
 
   const byDomain = new Map<string, M5SeoDomainRecord>();
@@ -181,7 +295,15 @@ export async function fetchM5SeoDomains(filters?: {
 
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
-    const rawDomainOrUrl = pickString(obj, ['domain', 'url', 'site_url', 'website', 'host']);
+    const rawDomainOrUrl = pickString(obj, [
+      'domain_name',
+      'domainName',
+      'domain',
+      'url',
+      'site_url',
+      'website',
+      'host',
+    ]);
     const domain = normalizeBareDomain(rawDomainOrUrl);
     if (!domain) continue;
 
@@ -193,7 +315,10 @@ export async function fetchM5SeoDomains(filters?: {
     const status = pickString(obj, ['status', 'site_status', 'm5_status']);
     const pic = pickString(obj, ['pic', 'owner', 'assignee', 'staff', 'pic_name']);
     const name = pickString(obj, ['name', 'title', 'label', 'site_name']) || domain;
-    const notes = pickString(obj, ['note', 'notes', 'description', 'remark']);
+    const domainType = pickString(obj, ['domain_type', 'domainType', 'type']);
+    const notes =
+      pickString(obj, ['note', 'notes', 'description', 'remark']) ||
+      (domainType ? `Loại: ${domainType}` : '');
 
     byDomain.set(domain, {
       domain,
@@ -235,7 +360,8 @@ export async function checkDomainsInM5(rawDomains: string[]): Promise<Map<string
   const CHUNK_SIZE = 100;
   for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
     const batch = unique.slice(i, i + CHUNK_SIZE);
-    const payload = await m5FetchJson('/api/external/m5-check', {
+    const checkPath = getEffectiveM5CheckPath();
+    const payload = await m5FetchJson(checkPath, {
       method: 'POST',
       body: { domains: batch },
     });
@@ -254,7 +380,16 @@ export async function checkDomainsInM5(rawDomains: string[]): Promise<Map<string
         if (item && typeof item === 'object') {
           const obj = item as Record<string, unknown>;
           const d = normalizeBareDomain(
-            pickString(obj, ['domain', 'host', 'url', 'input', 'normalizedDomain', 'normalized_domain'])
+            pickString(obj, [
+              'domain_name',
+              'domainName',
+              'domain',
+              'host',
+              'url',
+              'input',
+              'normalizedDomain',
+              'normalized_domain',
+            ])
           );
           if (!d) continue;
           const flag = interpretBooleanFlag(obj);
@@ -274,7 +409,15 @@ export async function checkDomainsInM5(rawDomains: string[]): Promise<Map<string
               typeof entry === 'string'
                 ? normalizeBareDomain(entry)
                 : entry && typeof entry === 'object'
-                  ? normalizeBareDomain(pickString(entry as Record<string, unknown>, ['domain', 'url', 'host']))
+                  ? normalizeBareDomain(
+                      pickString(entry as Record<string, unknown>, [
+                        'domain_name',
+                        'domainName',
+                        'domain',
+                        'url',
+                        'host',
+                      ])
+                    )
                   : '';
             if (d) parsedChunk.set(d, true);
           }
@@ -288,7 +431,15 @@ export async function checkDomainsInM5(rawDomains: string[]): Promise<Map<string
               typeof entry === 'string'
                 ? normalizeBareDomain(entry)
                 : entry && typeof entry === 'object'
-                  ? normalizeBareDomain(pickString(entry as Record<string, unknown>, ['domain', 'url', 'host']))
+                  ? normalizeBareDomain(
+                      pickString(entry as Record<string, unknown>, [
+                        'domain_name',
+                        'domainName',
+                        'domain',
+                        'url',
+                        'host',
+                      ])
+                    )
                   : '';
             if (d) parsedChunk.set(d, false);
           }

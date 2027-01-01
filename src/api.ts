@@ -19,45 +19,206 @@ export function withBase(path: string): string {
   return clean;
 }
 
-async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+let authToken: string | null = null;
+let onUnauthorizedHandler: (() => void) | null = null;
+
+export function setAuthToken(token: string | null) {
+  authToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+export function setOnUnauthorized(handler: (() => void) | null) {
+  onUnauthorizedHandler = handler;
+}
+
+function authHeaders(extra?: HeadersInit): HeadersInit {
+  const base: Record<string, string> = {};
+  if (authToken) {
+    base.Authorization = `Bearer ${authToken}`;
+  }
+  if (!extra) return base;
+  if (extra instanceof Headers) {
+    extra.forEach((v, k) => {
+      base[k] = v;
+    });
+    return base;
+  }
+  if (Array.isArray(extra)) {
+    for (const [k, v] of extra) base[k] = v;
+    return base;
+  }
+  return { ...base, ...extra };
+}
+
+export async function fetchBlobWithAuth(url: string): Promise<Blob> {
   const response = await fetch(withBase(url), {
-    headers: {
+    headers: authHeaders(),
+  });
+  if (response.status === 401 && onUnauthorizedHandler) {
+    onUnauthorizedHandler();
+  }
+  if (!response.ok) {
+    throw new Error(`Không thể tải tệp (${response.status})`);
+  }
+  return response.blob();
+}
+
+async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const isPublicAuthCall =
+    url === '/api/auth/status' || url === '/api/auth/login' || url === '/api/auth/setup';
+
+  const response = await fetch(withBase(url), {
+    ...options,
+    headers: authHeaders({
       'Content-Type': 'application/json',
       ...(options?.headers || {}),
-    },
-    ...options,
+    }),
   });
   const data = await response.json().catch(() => ({}));
+  if (response.status === 401 && !isPublicAuthCall && onUnauthorizedHandler) {
+    onUnauthorizedHandler();
+  }
   if (!response.ok) {
     const err = new Error(data.error || `Yêu cầu thất bại (${response.status})`) as Error & {
       status?: number;
       code?: string;
+      clientIp?: string;
     };
     err.status = response.status;
-    err.code = data.status;
+    err.code = data.code || data.status;
+    err.clientIp = data.clientIp;
     throw err;
   }
   return data as T;
 }
 
 export const api = {
+  getAuthStatus: () => requestJson<import('./types.ts').AuthStatusResponse>('/api/auth/status'),
+  setupAdmin: (payload: { username: string; password: string; display_name?: string }) =>
+    requestJson<{ token: string; user: import('./types.ts').AuthUser; clientIp: string }>(
+      '/api/auth/setup',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  login: (payload: { username: string; password: string }) =>
+    requestJson<{ token: string; user: import('./types.ts').AuthUser; clientIp: string }>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  getMe: () =>
+    requestJson<{ user: import('./types.ts').AuthUser; clientIp: string; ipCheckEnabled: boolean }>(
+      '/api/auth/me'
+    ),
+  logout: () => requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changePassword: (payload: { currentPassword: string; newPassword: string }) =>
+    requestJson<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getUsers: () => requestJson<import('./types.ts').UsersListResponse>('/api/users'),
+  createUser: (payload: {
+    username: string;
+    display_name?: string;
+    password: string;
+    role: import('./types.ts').UserRole;
+    is_active?: boolean;
+    bypass_ip?: boolean;
+    ips?: string[];
+  }) =>
+    requestJson<{ user: import('./types.ts').AuthUser }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (
+    id: number,
+    payload: {
+      display_name?: string;
+      password?: string;
+      role?: import('./types.ts').UserRole;
+      is_active?: boolean;
+      bypass_ip?: boolean;
+    }
+  ) =>
+    requestJson<{ user: import('./types.ts').AuthUser }>(`/api/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (id: number) =>
+    requestJson<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
+  addUserIp: (userId: number, payload: { ip_address: string; note?: string }) =>
+    requestJson<{ user: import('./types.ts').AuthUser }>(`/api/users/${userId}/ips`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUserIp: (
+    ipId: number,
+    payload: { status: import('./types.ts').IpApprovalStatus; note?: string }
+  ) =>
+    requestJson<{ ok: boolean; user: import('./types.ts').AuthUser }>(`/api/user-ips/${ipId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteUserIp: (ipId: number) =>
+    requestJson<{ ok: boolean }>(`/api/user-ips/${ipId}`, { method: 'DELETE' }),
+  syncUsers: () =>
+    requestJson<{
+      ok: boolean;
+      total: number;
+      added: number;
+      updated: number;
+      skipped: number;
+      ipsApproved: number;
+    }>('/api/users/sync', { method: 'POST' }),
+  testAccountSync: () =>
+    requestJson<{
+      ok: boolean;
+      count?: number;
+      latencyMs?: number;
+      error?: string;
+    }>('/api/settings/test-account-sync', { method: 'POST' }),
+
   getOverview: () => requestJson<OverviewResponse>('/api/overview'),
   getAiStatus: () => requestJson<import('./types.ts').AiPoolStatus>('/api/ai/status'),
   getSites: () => requestJson<{ sites: SiteRecord[] }>('/api/sites'),
-  createSite: (payload: { url: string; name?: string; group_name?: string; notes?: string }) =>
+  createSite: (payload: {
+    url: string;
+    name?: string;
+    group_name?: string;
+    brand?: string;
+    notes?: string;
+  }) =>
     requestJson<{ site: SiteRecord }>('/api/sites', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  bulkCreateSites: (payload: { urls: string; group_name?: string }) =>
-    requestJson<{ added: number; skipped: number; invalid: string[] }>('/api/sites/bulk', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  bulkCreateSites: (payload: {
+    urls: string;
+    group_name?: string;
+    brand?: string;
+    updateExistingBrand?: boolean;
+  }) =>
+    requestJson<{ added: number; skipped: number; updatedBrand?: number; invalid: string[] }>(
+      '/api/sites/bulk',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
   bulkCheckSites: (payload: {
     urls?: string;
     siteIds?: number[];
     group_name?: string;
+    brand?: string;
+    updateExistingBrand?: boolean;
     aiStrategy?: import('./types.ts').AiStrategy;
   }) =>
     requestJson<{
@@ -85,7 +246,14 @@ export const api = {
     }),
   updateSite: (
     id: number,
-    payload: { url?: string; name?: string; group_name?: string; notes?: string; last_status?: string }
+    payload: {
+      url?: string;
+      name?: string;
+      group_name?: string;
+      brand?: string;
+      notes?: string;
+      last_status?: string;
+    }
   ) =>
     requestJson<{ site: SiteRecord }>(`/api/sites/${id}`, {
       method: 'PUT',

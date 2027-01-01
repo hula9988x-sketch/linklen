@@ -35,6 +35,7 @@ export function SettingsTab({ onNotify }: SettingsTabProps) {
   const [saving, setSaving] = useState(false);
   const [resettingKey, setResettingKey] = useState<string | null>(null);
   const [testingM5, setTestingM5] = useState(false);
+  const [testingSync, setTestingSync] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
@@ -160,6 +161,25 @@ export function SettingsTab({ onNotify }: SettingsTabProps) {
     }
   };
 
+  const handleTestAccountSync = async () => {
+    setTestingSync(true);
+    setTestResult(null);
+    try {
+      const res = await api.testAccountSync();
+      setTestResult({
+        ok: true,
+        message: `Kết nối API đồng bộ tài khoản thành công: đọc được ${res.count ?? 0} tài khoản (${res.latencyMs ?? 0}ms).`,
+      });
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Không thể kết nối API đồng bộ tài khoản.',
+      });
+    } finally {
+      setTestingSync(false);
+    }
+  };
+
   const handleCopyTemplate = async () => {
     if (!data?.envTemplate) return;
     try {
@@ -237,6 +257,19 @@ export function SettingsTab({ onNotify }: SettingsTabProps) {
           </button>
           <button
             type="button"
+            onClick={() => void handleTestAccountSync()}
+            disabled={testingSync}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+          >
+            {testingSync ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            Test đồng bộ User
+          </button>
+          <button
+            type="button"
             onClick={() => void handleSave()}
             disabled={saving || !hasChanges}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
@@ -301,20 +334,36 @@ export function SettingsTab({ onNotify }: SettingsTabProps) {
                     </div>
 
                     <div className="lg:col-span-7 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                      <input
-                        type={item.type === 'number' ? 'number' : 'text'}
-                        min={item.min}
-                        max={item.max}
-                        value={drafts[item.key] ?? ''}
-                        onChange={(e) =>
-                          setDrafts((prev) => ({
-                            ...prev,
-                            [item.key]: e.target.value,
-                          }))
-                        }
-                        placeholder={item.placeholder}
-                        className="flex-1 px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
-                      />
+                      {item.type === 'boolean' ? (
+                        <select
+                          value={(drafts[item.key] ?? 'true').toLowerCase() === 'false' ? 'false' : 'true'}
+                          onChange={(e) =>
+                            setDrafts((prev) => ({
+                              ...prev,
+                              [item.key]: e.target.value,
+                            }))
+                          }
+                          className="flex-1 px-3 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+                        >
+                          <option value="true">Bật (Bắt buộc duyệt IP khi đăng nhập)</option>
+                          <option value="false">Tắt (Không chặn IP khi đăng nhập)</option>
+                        </select>
+                      ) : (
+                        <input
+                          type={item.type === 'number' ? 'number' : 'text'}
+                          min={item.min}
+                          max={item.max}
+                          value={drafts[item.key] ?? ''}
+                          onChange={(e) =>
+                            setDrafts((prev) => ({
+                              ...prev,
+                              [item.key]: e.target.value,
+                            }))
+                          }
+                          placeholder={item.placeholder}
+                          className="flex-1 px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+                        />
+                      )}
                       {item.overrideValue !== null && (
                         <button
                           type="button"

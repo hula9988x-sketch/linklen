@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, withBase } from '../api.ts';
+import { api, fetchBlobWithAuth } from '../api.ts';
 import {
   CATEGORY_LABELS,
   type ExtractedLinkRecord,
@@ -297,11 +297,24 @@ export function LinksTab({
     void onScanSites(uniqueTargetSites);
   };
 
-  const csvHref = withBase(
-    `/api/export/csv?category=${encodeURIComponent(
+  const handleDownloadCsv = async () => {
+    const path = `/api/export/csv?category=${encodeURIComponent(
       mode === 'banners' ? 'banners_group' : 'backlinks_group'
-    )}${siteFilter !== 'all' ? `&site_id=${encodeURIComponent(siteFilter)}` : ''}`
-  );
+    )}${siteFilter !== 'all' ? `&site_id=${encodeURIComponent(siteFilter)}` : ''}`;
+    try {
+      const blob = await fetchBlobWithAuth(path);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `linklens-${mode}-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Xuất CSV thất bại', 'error');
+    }
+  };
 
   const filterButtons =
     mode === 'banners'
@@ -473,13 +486,14 @@ export function LinksTab({
                 : `Quét site theo bộ lọc (${uniqueTargetSites.length})`}
             </button>
 
-            <a
-              href={csvHref}
+            <button
+              type="button"
+              onClick={() => void handleDownloadCsv()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               CSV
-            </a>
+            </button>
           </div>
         </div>
 

@@ -33,15 +33,56 @@ import { traceRedirects } from './server/redirect.ts';
 import { resolveReviveZones } from './server/revive.ts';
 import { captureSiteScreenshot, resolveSafeScreenshotPath } from './server/screenshot.ts';
 import {
+  authenticateUserCredentials,
+  countActiveAdmins,
+  createSession,
+  deleteSessionByHash,
+  fetchAccountsFromExternalTool,
+  getAccountSyncConfigStatus,
+  getClientIp,
+  getSafeUserById,
+  hashPassword,
+  isEnvAdminConfigured,
+  listAllUsers,
+  listPendingIpRequests,
+  needsInitialSetup,
+  normalizeIp,
+  normalizeUsername,
+  parseExternalAccountsPayload,
+  requireAuth,
+  requireRole,
+  revokeUserSessions,
+  safeEqualString,
+  upsertSyncedAccounts,
+  verifyOrRequestIp,
+  verifyPassword,
+} from './server/auth.ts';
+import {
   getEffectiveDefaultScanGroup,
+  isIpCheckEnabled,
   listSettingsPayload,
   resetNonSecretSetting,
   updateNonSecretSettings,
 } from './server/settings.ts';
 import { assertSafePublicUrl, fetchPublicHtml } from './server/ssrf.ts';
 
+function getCliFlag(flag: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag && args[i + 1]) return args[i + 1];
+    if (args[i].startsWith(`${flag}=`)) return args[i].slice(flag.length + 1);
+  }
+  return undefined;
+}
+
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+app.set('trust proxy', 1);
+const cliPort = Number(getCliFlag('--port'));
+const PORT =
+  Number.isInteger(cliPort) && cliPort > 0 && cliPort < 65536
+    ? cliPort
+    : Number(process.env.PORT) || 3000;
+const HOST = getCliFlag('--host') || process.env.HOST || '0.0.0.0';
 
 app.use(express.json({ limit: '5mb' }));
 
@@ -81,18 +122,22 @@ const SiteCreateSchema = z.object({
   url: z.string().min(3).max(500),
   name: z.string().max(120).optional(),
   group_name: z.string().max(80).optional(),
+  brand: z.string().max(80).optional(),
   notes: z.string().max(500).optional(),
 });
 
 const SiteBulkSchema = z.object({
   urls: z.string().min(3).max(20000),
   group_name: z.string().max(80).optional(),
+  brand: z.string().max(80).optional(),
+  updateExistingBrand: z.boolean().optional().default(true),
 });
 
 const SiteUpdateSchema = z.object({
   url: z.string().min(3).max(500).optional(),
   name: z.string().min(1).max(120).optional(),
   group_name: z.string().max(80).optional(),
+  brand: z.string().max(80).optional(),
   notes: z.string().max(500).optional(),
   last_status: z.enum(['pending', 'ok', 'blocked', 'error', 'inactive']).optional(),
 });
@@ -106,10 +151,56 @@ const SiteBulkCheckSchema = z.object({
   urls: z.string().max(20000).optional(),
   siteIds: z.array(z.number().int().positive()).max(50).optional(),
   group_name: z.string().max(80).optional(),
+  brand: z.string().max(80).optional(),
+  updateExistingBrand: z.boolean().optional().default(true),
   aiStrategy: z
     .enum(['auto', 'gemini_first', 'groq_first', 'grok_first'])
     .optional()
     .default('auto'),
+});
+
+const AuthSetupSchema = z.object({
+  username: z.string().min(3).max(60),
+  password: z.string().min(6).max(128),
+  display_name: z.string().max(120).optional(),
+});
+
+const AuthLoginSchema = z.object({
+  username: z.string().min(1).max(120),
+  password: z.string().min(1).max(128),
+});
+
+const ChangePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(128),
+  newPassword: z.string().min(6).max(128),
+});
+
+const UserCreateSchema = z.object({
+  username: z.string().min(2).max(60),
+  display_name: z.string().max(120).optional(),
+  password: z.string().min(6).max(128),
+  role: z.enum(['admin', 'editor', 'viewer']).default('viewer'),
+  is_active: z.boolean().optional().default(true),
+  bypass_ip: z.boolean().optional().default(false),
+  ips: z.array(z.string().max(64)).max(50).optional(),
+});
+
+const UserUpdateSchema = z.object({
+  display_name: z.string().min(1).max(120).optional(),
+  password: z.string().min(6).max(128).optional(),
+  role: z.enum(['admin', 'editor', 'viewer']).optional(),
+  is_active: z.boolean().optional(),
+  bypass_ip: z.boolean().optional(),
+});
+
+const UserIpCreateSchema = z.object({
+  ip_address: z.string().min(3).max(64),
+  note: z.string().max(200).optional(),
+});
+
+const UserIpPatchSchema = z.object({
+  status: z.enum(['approved', 'pending', 'rejected']),
+  note: z.string().max(200).optional(),
 });
 
 const SiteQcSchema = z.object({
@@ -375,6 +466,418 @@ function persistScanFailure(payload: {
   return Number(res.lastInsertRowid);
 }
 
+// 0. Public Auth Routes & External Account Push Sync
+app.get('/api/auth/status', (req, res) => {
+  res.json({
+    needsSetup: needsInitialSetup(),
+    ipCheckEnabled: isIpCheckEnabled(),
+    clientIp: getClientIp(req),
+    envAdminConfigured: isEnvAdminConfigured(),
+  });
+});
+
+app.post('/api/auth/setup', (req, res) => {
+  if (!needsInitialSetup()) {
+    return res.status(403).json({
+      error: 'Tài khoản Admin đã được thiết lập trước đó.',
+    });
+  }
+  const parsed = AuthSetupSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: 'Tên đăng nhập (≥3 ký tự) hoặc mật khẩu (≥6 ký tự) không hợp lệ.',
+    });
+  }
+  const username = normalizeUsername(parsed.data.username);
+  if (!username || username.length < 3) {
+    return res.status(400).json({ error: 'Tên đăng nhập không hợp lệ.' });
+  }
+  const clientIp = getClientIp(req);
+  const now = new Date().toISOString();
+
+  let newUserId = 0;
+  try {
+    const tx = db.transaction(() => {
+      if (!needsInitialSetup()) {
+        throw new Error('ALREADY_CONFIGURED');
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO users (username, display_name, password_hash, role, is_active, bypass_ip, source, created_at, updated_at)
+           VALUES (?, ?, ?, 'admin', 1, 1, 'local', ?, ?)`
+        )
+        .run(
+          username,
+          (parsed.data.display_name || username).trim(),
+          hashPassword(parsed.data.password),
+          now,
+          now
+        );
+      newUserId = Number(info.lastInsertRowid);
+      if (clientIp && clientIp !== 'unknown') {
+        db.prepare(
+          `INSERT OR IGNORE INTO user_ips (user_id, ip_address, status, source, note, reviewed_by, reviewed_at, created_at)
+           VALUES (?, ?, 'approved', 'setup', 'IP thiết lập Admin lần đầu', ?, ?, ?)`
+        ).run(newUserId, clientIp, newUserId, now, now);
+      }
+    });
+    tx();
+  } catch (err) {
+    if (err instanceof Error && err.message === 'ALREADY_CONFIGURED') {
+      return res.status(403).json({ error: 'Tài khoản Admin đã được thiết lập trước đó.' });
+    }
+    return res.status(400).json({ error: 'Không thể tạo tài khoản Admin.' });
+  }
+
+  const token = createSession({
+    userId: newUserId,
+    ip: clientIp,
+    userAgent: req.headers['user-agent'],
+  });
+  const user = getSafeUserById(newUserId);
+  return res.status(201).json({ token, user, clientIp });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const parsed = AuthLoginSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.' });
+  }
+  const user = authenticateUserCredentials(parsed.data.username, parsed.data.password);
+  if (!user) {
+    return res.status(401).json({ error: 'Sai tên đăng nhập, mật khẩu hoặc tài khoản đang bị khóa.' });
+  }
+
+  const clientIp = getClientIp(req);
+  const ipCheck = verifyOrRequestIp(user, clientIp);
+  if (!ipCheck.allowed) {
+    return res.status(403).json({
+      error: ipCheck.message || 'IP hiện tại chưa được duyệt.',
+      code: 'IP_NOT_APPROVED',
+      ipStatus: ipCheck.status,
+      clientIp,
+    });
+  }
+
+  const token = createSession({
+    userId: user.id,
+    ip: clientIp,
+    userAgent: req.headers['user-agent'],
+  });
+  return res.json({ token, user: getSafeUserById(user.id), clientIp });
+});
+
+// External push webhook to sync accounts (user, password, ip) using server-side ACCOUNT_SYNC_API_KEY
+app.post('/api/external/sync-accounts', (req, res) => {
+  const expectedKey = (process.env.ACCOUNT_SYNC_API_KEY || '').trim();
+  if (!expectedKey) {
+    return res.status(503).json({
+      error: 'Chưa cấu hình ACCOUNT_SYNC_API_KEY trên server (.env hoặc Settings > Secrets).',
+    });
+  }
+  const providedKey = String(req.headers['x-api-key'] || '').trim();
+  if (!safeEqualString(providedKey, expectedKey)) {
+    return res.status(401).json({ error: 'Khóa x-api-key không hợp lệ.' });
+  }
+  const records = parseExternalAccountsPayload(req.body);
+  if (records.length === 0) {
+    return res.status(400).json({ error: 'Không tìm thấy danh sách tài khoản hợp lệ trong body.' });
+  }
+  const summary = upsertSyncedAccounts(records);
+  return res.json({ ok: true, ...summary });
+});
+
+// Global authentication gate for all remaining /api/* routes
+app.use('/api', requireAuth);
+
+// Role-based access guard for sensitive mutations & admin endpoints
+app.use('/api', (req, res, next) => {
+  const p = req.path;
+  const m = req.method.toUpperCase();
+
+  // Admin-only areas
+  if (
+    p.startsWith('/users') ||
+    p.startsWith('/user-ips') ||
+    p.startsWith('/settings') ||
+    (m === 'DELETE' && (p.startsWith('/sites/') || p.startsWith('/links/')))
+  ) {
+    requireRole('admin')(req, res, next);
+    return;
+  }
+
+  // Self-service auth routes allowed for all authenticated users
+  if (p === '/auth/me' || p === '/auth/logout' || p === '/auth/change-password') {
+    next();
+    return;
+  }
+
+  // Editor or Admin required for all non-GET mutations
+  if (m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS') {
+    requireRole('editor', 'admin')(req, res, next);
+    return;
+  }
+
+  next();
+});
+
+app.get('/api/auth/me', (req, res) => {
+  res.json({
+    user: req.auth!.user,
+    clientIp: req.auth!.ip,
+    ipCheckEnabled: isIpCheckEnabled(),
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (req.auth) {
+    deleteSessionByHash(req.auth.tokenHash);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', (req, res) => {
+  const parsed = ChangePasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Mật khẩu mới phải có ít nhất 6 ký tự.' });
+  }
+  const userId = req.auth!.user.id;
+  const row = db.prepare('SELECT password_hash, source FROM users WHERE id = ?').get(userId) as
+    | { password_hash: string; source: string }
+    | undefined;
+  if (!row) {
+    return res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+  }
+  if (row.source === 'env') {
+    return res.status(400).json({
+      error: 'Tài khoản Admin đang quản lý qua biến môi trường ADMIN_PASSWORD trên server.',
+    });
+  }
+  if (!verifyPassword(parsed.data.currentPassword, row.password_hash)) {
+    return res.status(400).json({ error: 'Mật khẩu hiện tại không đúng.' });
+  }
+  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+    hashPassword(parsed.data.newPassword),
+    new Date().toISOString(),
+    userId
+  );
+  res.json({ ok: true });
+});
+
+// 0b. Admin User, Role & IP Approval Management
+app.get('/api/users', (_req, res) => {
+  res.json({
+    users: listAllUsers(),
+    pendingIps: listPendingIpRequests(),
+    syncConfig: getAccountSyncConfigStatus(),
+    ipCheckEnabled: isIpCheckEnabled(),
+  });
+});
+
+app.post('/api/users', (req, res) => {
+  const parsed = UserCreateSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Thông tin tài khoản không hợp lệ (mật khẩu ≥ 6 ký tự).' });
+  }
+  const username = normalizeUsername(parsed.data.username);
+  if (!username || username.length < 2) {
+    return res.status(400).json({ error: 'Tên đăng nhập không hợp lệ.' });
+  }
+  const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+  if (existing) {
+    return res.status(409).json({ error: `Tài khoản "${username}" đã tồn tại.` });
+  }
+  const now = new Date().toISOString();
+  const info = db
+    .prepare(
+      `INSERT INTO users (username, display_name, password_hash, role, is_active, bypass_ip, source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'local', ?, ?)`
+    )
+    .run(
+      username,
+      (parsed.data.display_name || username).trim(),
+      hashPassword(parsed.data.password),
+      parsed.data.role,
+      parsed.data.is_active ? 1 : 0,
+      parsed.data.bypass_ip ? 1 : 0,
+      now,
+      now
+    );
+  const newUserId = Number(info.lastInsertRowid);
+  if (parsed.data.ips && parsed.data.ips.length > 0) {
+    const insertIp = db.prepare(
+      `INSERT OR IGNORE INTO user_ips (user_id, ip_address, status, source, note, reviewed_by, reviewed_at, created_at)
+       VALUES (?, ?, 'approved', 'manual', 'Admin thêm khi tạo tài khoản', ?, ?, ?)`
+    );
+    for (const rawIp of parsed.data.ips) {
+      const cleanIp = normalizeIp(rawIp);
+      if (cleanIp) insertIp.run(newUserId, cleanIp, req.auth!.user.id, now, now);
+    }
+  }
+  res.status(201).json({ user: getSafeUserById(newUserId) });
+});
+
+app.patch('/api/users/:id', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID tài khoản không hợp lệ.' });
+  }
+  const parsed = UserUpdateSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Dữ liệu cập nhật không hợp lệ.' });
+  }
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+  }
+
+  const nextRole = parsed.data.role ?? String(existing.role);
+  const nextActive =
+    parsed.data.is_active !== undefined ? (parsed.data.is_active ? 1 : 0) : Number(existing.is_active);
+  const wasActiveAdmin = existing.role === 'admin' && Number(existing.is_active) === 1;
+  const willStayActiveAdmin = nextRole === 'admin' && nextActive === 1;
+  if (wasActiveAdmin && !willStayActiveAdmin && countActiveAdmins() <= 1 && !isEnvAdminConfigured()) {
+    return res.status(400).json({ error: 'Không thể hạ quyền hoặc khóa Admin cuối cùng.' });
+  }
+
+  const nextDisplay = parsed.data.display_name ?? String(existing.display_name);
+  const nextBypass =
+    parsed.data.bypass_ip !== undefined ? (parsed.data.bypass_ip ? 1 : 0) : Number(existing.bypass_ip);
+  const now = new Date().toISOString();
+
+  if (parsed.data.password) {
+    db.prepare(
+      `UPDATE users
+       SET display_name = ?, role = ?, is_active = ?, bypass_ip = ?, password_hash = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(nextDisplay, nextRole, nextActive, nextBypass, hashPassword(parsed.data.password), now, id);
+    revokeUserSessions(id);
+  } else {
+    db.prepare(
+      `UPDATE users
+       SET display_name = ?, role = ?, is_active = ?, bypass_ip = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(nextDisplay, nextRole, nextActive, nextBypass, now, id);
+    if (nextActive === 0) revokeUserSessions(id);
+  }
+
+  res.json({ user: getSafeUserById(id) });
+});
+
+app.delete('/api/users/:id', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID tài khoản không hợp lệ.' });
+  }
+  if (id === req.auth!.user.id) {
+    return res.status(400).json({ error: 'Không thể tự xóa tài khoản đang đăng nhập.' });
+  }
+  const existing = db.prepare('SELECT role, is_active FROM users WHERE id = ?').get(id) as
+    | { role: string; is_active: number }
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+  }
+  if (existing.role === 'admin' && existing.is_active === 1 && countActiveAdmins() <= 1 && !isEnvAdminConfigured()) {
+    return res.status(400).json({ error: 'Không thể xóa Admin cuối cùng.' });
+  }
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+app.post('/api/users/:id/ips', (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'ID tài khoản không hợp lệ.' });
+  }
+  const parsed = UserIpCreateSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Địa chỉ IP không hợp lệ.' });
+  }
+  const ipAddress = normalizeIp(parsed.data.ip_address);
+  if (!ipAddress) {
+    return res.status(400).json({ error: 'Định dạng địa chỉ IP không hợp lệ.' });
+  }
+  const exists = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+  if (!exists) {
+    return res.status(404).json({ error: 'Không tìm thấy tài khoản.' });
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO user_ips (user_id, ip_address, status, source, note, reviewed_by, reviewed_at, created_at)
+     VALUES (?, ?, 'approved', 'manual', ?, ?, ?, ?)
+     ON CONFLICT(user_id, ip_address) DO UPDATE SET
+       status = 'approved',
+       note = excluded.note,
+       reviewed_by = excluded.reviewed_by,
+       reviewed_at = excluded.reviewed_at`
+  ).run(userId, ipAddress, (parsed.data.note || 'Admin duyệt thủ công').trim(), req.auth!.user.id, now, now);
+  res.status(201).json({ user: getSafeUserById(userId) });
+});
+
+app.patch('/api/user-ips/:ipId', (req, res) => {
+  const ipId = Number(req.params.ipId);
+  if (!Number.isInteger(ipId) || ipId <= 0) {
+    return res.status(400).json({ error: 'ID bản ghi IP không hợp lệ.' });
+  }
+  const parsed = UserIpPatchSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Trạng thái duyệt IP không hợp lệ.' });
+  }
+  const existing = db.prepare('SELECT user_id, ip_address, note FROM user_ips WHERE id = ?').get(ipId) as
+    | { user_id: number; ip_address: string; note: string }
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy bản ghi IP.' });
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE user_ips
+     SET status = ?, note = ?, reviewed_by = ?, reviewed_at = ?
+     WHERE id = ?`
+  ).run(
+    parsed.data.status,
+    parsed.data.note !== undefined ? parsed.data.note.trim() : existing.note,
+    req.auth!.user.id,
+    now,
+    ipId
+  );
+  if (parsed.data.status === 'rejected') {
+    revokeUserSessions(existing.user_id, existing.ip_address);
+  }
+  res.json({ ok: true, user: getSafeUserById(existing.user_id) });
+});
+
+app.delete('/api/user-ips/:ipId', (req, res) => {
+  const ipId = Number(req.params.ipId);
+  if (!Number.isInteger(ipId) || ipId <= 0) {
+    return res.status(400).json({ error: 'ID bản ghi IP không hợp lệ.' });
+  }
+  const existing = db.prepare('SELECT user_id, ip_address FROM user_ips WHERE id = ?').get(ipId) as
+    | { user_id: number; ip_address: string }
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy bản ghi IP.' });
+  }
+  db.prepare('DELETE FROM user_ips WHERE id = ?').run(ipId);
+  revokeUserSessions(existing.user_id, existing.ip_address);
+  res.json({ ok: true });
+});
+
+app.post('/api/users/sync', async (_req, res) => {
+  try {
+    const records = await fetchAccountsFromExternalTool();
+    const summary = upsertSyncedAccounts(records);
+    return res.json({ ok: true, ...summary });
+  } catch (err) {
+    return res.status(502).json({
+      error: err instanceof Error ? err.message : 'Đồng bộ tài khoản thất bại',
+    });
+  }
+});
+
 // 1. Overview KPI & Analytics
 app.get('/api/overview', async (_req, res) => {
   try {
@@ -519,16 +1022,19 @@ app.post('/api/sites', (req, res) => {
       return res.status(409).json({ error: `Website ${domain} đã tồn tại trong danh sách` });
     }
     const now = new Date().toISOString();
+    const brand = (parsed.data.brand || '').trim() || null;
+    const groupName = (parsed.data.group_name || '').trim() || brand || getEffectiveDefaultScanGroup();
     const info = db
       .prepare(
-        `INSERT INTO sites (domain, url, name, group_name, notes, last_status, created_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?)`
+        `INSERT INTO sites (domain, url, name, group_name, m5_brand, notes, last_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
       )
       .run(
         domain,
         url,
         (parsed.data.name || '').trim() || domain,
-        (parsed.data.group_name || '').trim() || 'SEO/Pub',
+        groupName,
+        brand,
         (parsed.data.notes || '').trim(),
         now
       );
@@ -550,23 +1056,37 @@ app.post('/api/sites/bulk', (req, res) => {
     .filter(Boolean);
 
   const now = new Date().toISOString();
-  const groupName = (parsed.data.group_name || '').trim() || 'SEO/Pub';
+  const brand = (parsed.data.brand || '').trim() || null;
+  const groupName = (parsed.data.group_name || '').trim() || brand || getEffectiveDefaultScanGroup();
+  const updateExistingBrand = parsed.data.updateExistingBrand !== false;
+
   const insertStmt = db.prepare(
-    `INSERT OR IGNORE INTO sites (domain, url, name, group_name, notes, last_status, created_at)
-     VALUES (?, ?, ?, ?, '', 'pending', ?)`
+    `INSERT OR IGNORE INTO sites (domain, url, name, group_name, m5_brand, notes, last_status, created_at)
+     VALUES (?, ?, ?, ?, ?, '', 'pending', ?)`
+  );
+  const updateBrandStmt = db.prepare(
+    `UPDATE sites SET m5_brand = ?, group_name = ? WHERE domain = ?`
   );
 
   let added = 0;
   let skipped = 0;
+  let updatedBrand = 0;
   const invalid: string[] = [];
 
   const runBulk = db.transaction(() => {
-    for (const raw of tokens.slice(0, 100)) {
+    for (const raw of tokens.slice(0, 200)) {
       try {
         const { url, domain } = normalizeDomain(raw);
-        const info = insertStmt.run(domain, url, domain, groupName, now);
-        if (info.changes > 0) added++;
-        else skipped++;
+        const info = insertStmt.run(domain, url, domain, groupName, brand, now);
+        if (info.changes > 0) {
+          added++;
+        } else {
+          skipped++;
+          if (brand && updateExistingBrand) {
+            const u = updateBrandStmt.run(brand, groupName, domain);
+            if (u.changes > 0) updatedBrand++;
+          }
+        }
       } catch {
         invalid.push(raw);
       }
@@ -574,7 +1094,7 @@ app.post('/api/sites/bulk', (req, res) => {
   });
   runBulk();
 
-  res.json({ added, skipped, invalid });
+  res.json({ added, skipped, updatedBrand, invalid });
 });
 
 app.put('/api/sites/:id', (req, res) => {
@@ -601,13 +1121,18 @@ app.put('/api/sites/:id', (req, res) => {
       nextUrl = normalized.url;
       nextDomain = normalized.domain;
     }
+    const nextBrand =
+      parsed.data.brand !== undefined
+        ? parsed.data.brand.trim() || null
+        : (existing.m5_brand as string | null);
     db.prepare(
-      `UPDATE sites SET domain = ?, url = ?, name = ?, group_name = ?, notes = ?, last_status = ? WHERE id = ?`
+      `UPDATE sites SET domain = ?, url = ?, name = ?, group_name = ?, m5_brand = ?, notes = ?, last_status = ? WHERE id = ?`
     ).run(
       nextDomain,
       nextUrl,
       parsed.data.name ?? existing.name,
       parsed.data.group_name ?? existing.group_name,
+      nextBrand,
       parsed.data.notes ?? existing.notes,
       parsed.data.last_status ?? existing.last_status,
       id
@@ -732,6 +1257,24 @@ app.post('/api/settings/test-m5', async (_req, res) => {
     return res.status(502).json({
       ok: false,
       error: err instanceof Error ? err.message : 'Kết nối API M5 thất bại',
+      latencyMs: Date.now() - started,
+    });
+  }
+});
+
+app.post('/api/settings/test-account-sync', async (_req, res) => {
+  const started = Date.now();
+  try {
+    const accounts = await fetchAccountsFromExternalTool();
+    return res.json({
+      ok: true,
+      count: accounts.length,
+      latencyMs: Date.now() - started,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Kết nối API đồng bộ tài khoản thất bại',
       latencyMs: Date.now() - started,
     });
   }
@@ -905,10 +1448,15 @@ app.post('/api/sites/bulk-check', async (req, res) => {
       .slice(0, 50);
 
     const now = new Date().toISOString();
-    const groupName = (parsed.data.group_name || '').trim() || 'SEO/Pub';
+    const brand = (parsed.data.brand || '').trim() || null;
+    const groupName = (parsed.data.group_name || '').trim() || brand || getEffectiveDefaultScanGroup();
+    const updateExistingBrand = parsed.data.updateExistingBrand !== false;
     const insertStmt = db.prepare(
-      `INSERT OR IGNORE INTO sites (domain, url, name, group_name, notes, last_status, created_at)
-       VALUES (?, ?, ?, ?, '', 'pending', ?)`
+      `INSERT OR IGNORE INTO sites (domain, url, name, group_name, m5_brand, notes, last_status, created_at)
+       VALUES (?, ?, ?, ?, ?, '', 'pending', ?)`
+    );
+    const updateBrandStmt = db.prepare(
+      `UPDATE sites SET m5_brand = ?, group_name = ? WHERE domain = ?`
     );
     const getByDomain = db.prepare('SELECT id FROM sites WHERE domain = ?');
 
@@ -916,12 +1464,15 @@ app.post('/api/sites/bulk-check', async (req, res) => {
       for (const raw of tokens) {
         try {
           const { url, domain } = normalizeDomain(raw);
-          const info = insertStmt.run(domain, url, domain, groupName, now);
+          const info = insertStmt.run(domain, url, domain, groupName, brand, now);
           if (info.changes > 0) {
             added++;
             targetSiteIds.push(Number(info.lastInsertRowid));
           } else {
             skipped++;
+            if (brand && updateExistingBrand) {
+              updateBrandStmt.run(brand, groupName, domain);
+            }
             const existing = getByDomain.get(domain) as { id: number } | undefined;
             if (existing) targetSiteIds.push(existing.id);
           }
@@ -2050,8 +2601,8 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`LinkLens server running on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`LinkLens server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   });
 }
 

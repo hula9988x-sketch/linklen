@@ -1,5 +1,7 @@
 import {
   Camera,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   ExternalLink,
   Eye,
@@ -43,8 +45,11 @@ interface SitesTabProps {
   onOpenHtmlForSite: (site: SiteRecord) => void;
   onViewLinksForSite: (siteId: number, mode: 'banners' | 'backlinks') => void;
   onOpenSettings?: () => void;
+  userRole?: import('../types.ts').UserRole;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
+
+const PAGE_SIZE = 100;
 
 export function SitesTab({
   sites,
@@ -58,14 +63,18 @@ export function SitesTab({
   onOpenHtmlForSite,
   onViewLinksForSite,
   onOpenSettings,
+  userRole = 'admin',
   onNotify,
 }: SitesTabProps) {
+  const canEdit = userRole === 'admin' || userRole === 'editor';
+  const canDelete = userRole === 'admin';
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [brandFilter, setBrandFilter] = useState<string>('all');
   const [picFilter, setPicFilter] = useState<string>('all');
   const [m5StatusFilter, setM5StatusFilter] = useState<string>('all');
   const [qcStatusFilter, setQcStatusFilter] = useState<string>('all');
+  const [page, setPage] = useState(1);
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [m5Config, setM5Config] = useState<M5ConfigStatus | null>(null);
@@ -78,10 +87,13 @@ export function SitesTab({
 
   const [formUrl, setFormUrl] = useState('');
   const [formName, setFormName] = useState('');
-  const [formGroup, setFormGroup] = useState('SEO/Pub');
+  const [formBrand, setFormBrand] = useState('');
+  const [formGroup, setFormGroup] = useState('SEO M5');
   const [formNotes, setFormNotes] = useState('');
   const [bulkText, setBulkText] = useState('');
-  const [bulkGroup, setBulkGroup] = useState('SEO/Pub');
+  const [bulkBrand, setBulkBrand] = useState('');
+  const [bulkGroup, setBulkGroup] = useState('SEO M5');
+  const [bulkUpdateExistingBrand, setBulkUpdateExistingBrand] = useState(true);
   const [bulkCheckWithAi, setBulkCheckWithAi] = useState(true);
   const [saving, setSaving] = useState(false);
   const [updatingStatusId, setUpdatingStatusId] = useState<number | null>(null);
@@ -160,6 +172,18 @@ export function SitesTab({
       );
     });
   }, [sites, statusFilter, brandFilter, picFilter, m5StatusFilter, qcStatusFilter, search]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search, statusFilter, brandFilter, picFilter, m5StatusFilter, qcStatusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageStart = (safePage - 1) * PAGE_SIZE;
+  const pagedSites = useMemo(
+    () => filtered.slice(pageStart, pageStart + PAGE_SIZE),
+    [filtered, pageStart]
+  );
 
   const filteredSelected = filtered.filter((s) => selectedIds.has(s.id));
   const allFilteredSelected = filtered.length > 0 && filteredSelected.length === filtered.length;
@@ -257,7 +281,8 @@ export function SitesTab({
         await api.updateSite(editingSite.id, {
           url: formUrl.trim(),
           name: formName.trim(),
-          group_name: formGroup.trim(),
+          brand: formBrand.trim(),
+          group_name: formGroup.trim() || formBrand.trim() || 'SEO M5',
           notes: formNotes.trim(),
         });
         onNotify(`Đã cập nhật ${formName || formUrl}`, 'success');
@@ -266,14 +291,19 @@ export function SitesTab({
         await api.createSite({
           url: formUrl.trim(),
           name: formName.trim() || undefined,
-          group_name: formGroup.trim() || 'SEO M5',
+          brand: formBrand.trim() || undefined,
+          group_name: formGroup.trim() || formBrand.trim() || 'SEO M5',
           notes: formNotes.trim(),
         });
-        onNotify(`Đã thêm website mới`, 'success');
+        onNotify(
+          `Đã thêm website mới${formBrand.trim() ? ` cho brand ${formBrand.trim()}` : ''}`,
+          'success'
+        );
         setAddOpen(false);
       }
       setFormUrl('');
       setFormName('');
+      setFormBrand('');
       setFormNotes('');
       await onRefresh();
     } catch (err) {
@@ -287,22 +317,31 @@ export function SitesTab({
     e.preventDefault();
     setSaving(true);
     try {
+      const cleanBrand = bulkBrand.trim() || undefined;
+      const cleanGroup = bulkGroup.trim() || cleanBrand || 'SEO M5';
       if (bulkCheckWithAi) {
         const res = await api.bulkCheckSites({
           urls: bulkText,
-          group_name: bulkGroup,
+          brand: cleanBrand,
+          group_name: cleanGroup,
+          updateExistingBrand: bulkUpdateExistingBrand,
         });
         onNotify(
-          `Đã thêm ${res.added} site mới (${res.checkedCount} đã kiểm tra AI: ${res.activeCount} hợp lệ, ${res.errorCount} bị lỗi${res.blockedCount ? `, ${res.blockedCount} bị chặn WAF` : ''}).`,
+          `Đã thêm ${res.added} site mới${cleanBrand ? ` (Brand: ${cleanBrand})` : ''} (${res.checkedCount} đã kiểm tra AI: ${res.activeCount} hợp lệ, ${res.errorCount} bị lỗi${res.blockedCount ? `, ${res.blockedCount} bị chặn WAF` : ''}).`,
           'success'
         );
         setBulkText('');
         setBulkOpen(false);
         await onRefresh();
       } else {
-        const res = await api.bulkCreateSites({ urls: bulkText, group_name: bulkGroup });
+        const res = await api.bulkCreateSites({
+          urls: bulkText,
+          brand: cleanBrand,
+          group_name: cleanGroup,
+          updateExistingBrand: bulkUpdateExistingBrand,
+        });
         onNotify(
-          `Đã thêm ${res.added} site mới (${res.skipped} trùng lặp${res.invalid.length ? `, ${res.invalid.length} không hợp lệ` : ''}).`,
+          `Đã thêm ${res.added} site mới${cleanBrand ? ` (Brand: ${cleanBrand})` : ''} (${res.skipped} trùng lặp${res.updatedBrand ? `, cập nhật brand ${res.updatedBrand}` : ''}${res.invalid.length ? `, ${res.invalid.length} không hợp lệ` : ''}).`,
           'success'
         );
         setBulkText('');
@@ -382,6 +421,7 @@ export function SitesTab({
     setEditingSite(site);
     setFormUrl(site.url);
     setFormName(site.name);
+    setFormBrand(site.m5_brand || '');
     setFormGroup(site.group_name);
     setFormNotes(site.notes || '');
   };
@@ -493,92 +533,98 @@ export function SitesTab({
             </select>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleSyncM5()}
-              disabled={syncingM5}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              title="Đồng bộ danh sách domain từ API /api/external/m5-seo-domains"
-            >
-              {syncingM5 ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
-              )}
-              {syncingM5 ? 'Đang đồng bộ...' : 'Đồng bộ SEO M5'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleCheckM5Target()}
-              disabled={checkingM5 || targetBatchSites.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              title="Tự kiểm tra redirect & đối chiếu M5 cho các site đã chọn hoặc đang lọc"
-            >
-              {checkingM5 ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <GitBranch className="w-3.5 h-3.5" />
-              )}
-              {selectedIds.size > 0
-                ? `Check M5 (${selectedIds.size})`
-                : `Check M5 (${filtered.length})`}
-            </button>
-
-            {inactiveSites.length > 0 && (
+          {canEdit && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => openInactiveReview()}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                onClick={() => void handleSyncM5()}
+                disabled={syncingM5}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                title="Đồng bộ danh sách domain từ API /api/external/m5-seo-domains"
               >
-                <Eye className="w-3.5 h-3.5" />
-                Review ({inactiveSites.length})
+                {syncingM5 ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                {syncingM5 ? 'Đang đồng bộ...' : 'Đồng bộ SEO M5'}
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={() => setBulkOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <ListPlus className="w-3.5 h-3.5" />
-              Nhập nhiều
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleCheckM5Target()}
+                disabled={checkingM5 || targetBatchSites.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                title="Tự kiểm tra redirect & đối chiếu M5 cho các site đã chọn hoặc đang lọc"
+              >
+                {checkingM5 ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <GitBranch className="w-3.5 h-3.5" />
+                )}
+                {selectedIds.size > 0
+                  ? `Check M5 (${selectedIds.size})`
+                  : `Check M5 (${filtered.length})`}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setFormUrl('');
-                setFormName('');
-                setFormGroup('SEO M5');
-                setFormNotes('');
-                setAddOpen(true);
-              }}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Thêm site
-            </button>
-
-            <button
-              type="button"
-              onClick={handleScanTarget}
-              disabled={isAnyScanRunning || targetBatchSites.length === 0}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              {isAnyScanRunning ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Play className="w-3.5 h-3.5" />
+              {inactiveSites.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openInactiveReview()}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Review ({inactiveSites.length})
+                </button>
               )}
-              {batchRunning && activeScanJob?.total
-                ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}...`
-                : selectedIds.size > 0
-                  ? `Quét đã chọn (${selectedIds.size})`
-                  : `Quét theo bộ lọc (${filtered.length})`}
-            </button>
-          </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkBrand(brandFilter !== 'all' ? brandFilter : '');
+                  setBulkOpen(true);
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <ListPlus className="w-3.5 h-3.5" />
+                Nhập nhiều
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setFormUrl('');
+                  setFormName('');
+                  setFormBrand(brandFilter !== 'all' ? brandFilter : '');
+                  setFormGroup('SEO M5');
+                  setFormNotes('');
+                  setAddOpen(true);
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Thêm site
+              </button>
+
+              <button
+                type="button"
+                onClick={handleScanTarget}
+                disabled={isAnyScanRunning || targetBatchSites.length === 0}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                {isAnyScanRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                {batchRunning && activeScanJob?.total
+                  ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}...`
+                  : selectedIds.size > 0
+                    ? `Quét đã chọn (${selectedIds.size})`
+                    : `Quét theo bộ lọc (${filtered.length})`}
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-100">
@@ -637,7 +683,7 @@ export function SitesTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
-                {filtered.map((site) => {
+                {pagedSites.map((site) => {
                   const isScanning = scanningSiteIds.has(site.id);
                   const safeUrl = safeHttpUrl(site.url);
                   const bannerTotal = site.banner_count ?? 0;
@@ -836,47 +882,53 @@ export function SitesTab({
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap align-top">
                         <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={isScanning || isAnyScanRunning}
-                            onClick={() => handleScanOne(site)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
-                          >
-                            {isScanning ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Play className="w-3 h-3" />
-                            )}
-                            {isScanning ? 'Đang quét' : 'Quét'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isAnyScanRunning}
-                            onClick={() => onOpenHtmlForSite(site)}
-                            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 rounded-md transition-colors"
-                            title="Quét từ mã HTML"
-                            aria-label="Quét từ mã HTML"
-                          >
-                            <Code2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(site)}
-                            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors"
-                            title="Chỉnh sửa site"
-                            aria-label="Chỉnh sửa site"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(site)}
-                            className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
-                            title="Xóa site"
-                            aria-label="Xóa site"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canEdit && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isScanning || isAnyScanRunning}
+                                onClick={() => handleScanOne(site)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                              >
+                                {isScanning ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Play className="w-3 h-3" />
+                                )}
+                                {isScanning ? 'Đang quét' : 'Quét'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isAnyScanRunning}
+                                onClick={() => onOpenHtmlForSite(site)}
+                                className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 rounded-md transition-colors"
+                                title="Quét từ mã HTML"
+                                aria-label="Quét từ mã HTML"
+                              >
+                                <Code2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(site)}
+                                className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-md transition-colors"
+                                title="Chỉnh sửa site"
+                                aria-label="Chỉnh sửa site"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(site)}
+                              className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
+                              title="Xóa site"
+                              aria-label="Xóa site"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -884,6 +936,41 @@ export function SitesTab({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {filtered.length > PAGE_SIZE && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t border-slate-200 bg-slate-50/70 text-xs text-slate-600">
+            <span className="tabular-nums">
+              Hiển thị{' '}
+              <span className="font-mono font-medium text-slate-900">
+                {pageStart + 1}–{Math.min(pageStart + PAGE_SIZE, filtered.length)}
+              </span>{' '}
+              / <span className="font-mono font-medium text-slate-900">{filtered.length}</span> site
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={safePage <= 1}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                Trước
+              </button>
+              <span className="font-mono text-slate-700 tabular-nums px-1">
+                Trang {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={safePage >= totalPages}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                Sau
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -934,7 +1021,20 @@ export function SitesTab({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Nhóm / Brand</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Brand (M5 SEO)
+                </label>
+                <input
+                  type="text"
+                  list="m5-brand-suggestions"
+                  value={formBrand}
+                  onChange={(e) => setFormBrand(e.target.value)}
+                  placeholder="Ví dụ: Alpha, Beta..."
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Nhóm</label>
                 <input
                   type="text"
                   value={formGroup}
@@ -1008,15 +1108,42 @@ export function SitesTab({
                   required
                 />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Nhóm mặc định</label>
-                <input
-                  type="text"
-                  value={bulkGroup}
-                  onChange={(e) => setBulkGroup(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Brand (M5 SEO)
+                  </label>
+                  <input
+                    type="text"
+                    list="m5-brand-suggestions"
+                    value={bulkBrand}
+                    onChange={(e) => setBulkBrand(e.target.value)}
+                    placeholder="Ví dụ: Alpha, Beta..."
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Nhóm mặc định
+                  </label>
+                  <input
+                    type="text"
+                    value={bulkGroup}
+                    onChange={(e) => setBulkGroup(e.target.value)}
+                    placeholder="Để trống sẽ dùng Brand"
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+                  />
+                </div>
               </div>
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bulkUpdateExistingBrand}
+                  onChange={(e) => setBulkUpdateExistingBrand(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                Cập nhật lại Brand nếu domain đã tồn tại trong danh sách
+              </label>
               <label className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1074,6 +1201,11 @@ export function SitesTab({
           onClose={() => setReviewOpen(false)}
         />
       )}
+      <datalist id="m5-brand-suggestions">
+        {brands.map((b) => (
+          <option key={b} value={b} />
+        ))}
+      </datalist>
     </div>
   );
 }

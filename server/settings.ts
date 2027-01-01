@@ -1,14 +1,14 @@
 import { db } from './db.ts';
 import { assertSafePublicUrl } from './ssrf.ts';
 
-export type SettingValueType = 'url' | 'number' | 'text';
+export type SettingValueType = 'url' | 'number' | 'text' | 'boolean';
 export type SettingSource = 'ui' | 'env' | 'default' | 'unset';
 
 export interface NonSecretSettingDef {
   key: string;
   label: string;
   description: string;
-  group: 'M5 API' | 'Hệ thống';
+  group: 'M5 API' | 'Đồng bộ User' | 'Bảo mật & Duyệt IP' | 'Hệ thống';
   type: SettingValueType;
   placeholder: string;
   defaultValue: string;
@@ -20,7 +20,7 @@ export interface SecretEnvDef {
   key: string;
   label: string;
   description: string;
-  group: 'M5 API' | 'AI Providers' | 'Runtime';
+  group: 'M5 API' | 'Đồng bộ User' | 'Auth' | 'AI Providers' | 'Runtime';
   kind: 'secret' | 'model' | 'runtime';
   altEnvKeys?: string[];
   multiKey?: boolean;
@@ -54,9 +54,59 @@ export const NON_SECRET_SETTING_DEFS: NonSecretSettingDef[] = [
     max: 60000,
   },
   {
+    key: 'M5_SEO_DOMAINS_PATH',
+    label: 'Đường dẫn API lấy danh sách SEO',
+    description:
+      'Path nối sau M5_API_BASE_URL khi đồng bộ domain SEO (mặc định /api/external/m5-seo-domains). Ví dụ nếu URL đầy đủ là https://xxtest.info/api/external/xx thì đặt Base URL là https://xxtest.info và Path này là /api/external/xx.',
+    group: 'M5 API',
+    type: 'text',
+    placeholder: '/api/external/m5-seo-domains',
+    defaultValue: '/api/external/m5-seo-domains',
+  },
+  {
+    key: 'M5_CHECK_PATH',
+    label: 'Đường dẫn API kiểm tra domain',
+    description: 'Path nối sau M5_API_BASE_URL khi check domain (mặc định /api/external/m5-check).',
+    group: 'M5 API',
+    type: 'text',
+    placeholder: '/api/external/m5-check',
+    defaultValue: '/api/external/m5-check',
+  },
+  {
+    key: 'ACCOUNT_SYNC_API_URL',
+    label: 'API URL đồng bộ tài khoản & IP',
+    description:
+      'Endpoint GET từ tool khác trả về danh sách user, password và IP tương ứng (ví dụ: https://tool.example.com/api/external/accounts). Ngoài ra tool khác cũng có thể đẩy trực tiếp vào POST /api/external/sync-accounts.',
+    group: 'Đồng bộ User',
+    type: 'url',
+    placeholder: 'https://tool.example.com/api/external/accounts',
+    defaultValue: '',
+  },
+  {
+    key: 'ACCOUNT_SYNC_TIMEOUT_MS',
+    label: 'Timeout đồng bộ User (ms)',
+    description: 'Thời gian chờ tối đa khi kéo danh sách tài khoản từ tool ngoài (3000 - 60000 ms).',
+    group: 'Đồng bộ User',
+    type: 'number',
+    placeholder: '15000',
+    defaultValue: '15000',
+    min: 3000,
+    max: 60000,
+  },
+  {
+    key: 'IP_CHECK_ENABLED',
+    label: 'Bắt buộc duyệt IP khi đăng nhập',
+    description:
+      'Khi bật, user đăng nhập từ IP chưa được duyệt sẽ bị chặn và tự động gửi yêu cầu duyệt IP tới Admin. Admin có thể bật "Bỏ qua duyệt IP" riêng cho từng tài khoản.',
+    group: 'Bảo mật & Duyệt IP',
+    type: 'boolean',
+    placeholder: 'true',
+    defaultValue: 'true',
+  },
+  {
     key: 'DEFAULT_SCAN_GROUP',
     label: 'Nhóm mặc định khi thêm website',
-    description: 'Nhóm gắn mặc định cho website mới khi không nhập tên nhóm hoặc đồng bộ không có brand.',
+    description: 'Nhóm gắn mặc định cho website mới khi không nhập brand hoặc tên nhóm.',
     group: 'Hệ thống',
     type: 'text',
     placeholder: 'SEO/Pub',
@@ -74,6 +124,27 @@ export const SERVER_ENV_DEFS: SecretEnvDef[] = [
     label: 'M5 Check API Key',
     description: 'Khóa xác thực header x-api-key khi gọi /api/external/m5-seo-domains và /api/external/m5-check.',
     group: 'M5 API',
+    kind: 'secret',
+  },
+  {
+    key: 'ACCOUNT_SYNC_API_KEY',
+    label: 'Account Sync API Key',
+    description: 'Khóa xác thực header x-api-key khi kéo dữ liệu từ tool khác hoặc khi tool khác đẩy vào POST /api/external/sync-accounts.',
+    group: 'Đồng bộ User',
+    kind: 'secret',
+  },
+  {
+    key: 'ADMIN_USERNAME',
+    label: 'Admin Username (tùy chọn)',
+    description: 'Tên đăng nhập Admin dự phòng qua biến môi trường server (mặc định admin nếu có ADMIN_PASSWORD).',
+    group: 'Auth',
+    kind: 'runtime',
+  },
+  {
+    key: 'ADMIN_PASSWORD',
+    label: 'Admin Password (tùy chọn)',
+    description: 'Mật khẩu Admin dự phòng qua biến môi trường server. Khi đặt biến này, tài khoản Admin luôn có thể đăng nhập để khôi phục.',
+    group: 'Auth',
     kind: 'secret',
   },
   {
@@ -239,6 +310,38 @@ export function getEffectiveM5TimeoutMs(): number {
   return Math.round(num);
 }
 
+export function getEffectiveM5SeoDomainsPath(): string {
+  const res = getEffectiveSetting('M5_SEO_DOMAINS_PATH');
+  const raw = (res.value || '/api/external/m5-seo-domains').trim();
+  return raw.startsWith('/') ? raw : `/${raw}`;
+}
+
+export function getEffectiveM5CheckPath(): string {
+  const res = getEffectiveSetting('M5_CHECK_PATH');
+  const raw = (res.value || '/api/external/m5-check').trim();
+  return raw.startsWith('/') ? raw : `/${raw}`;
+}
+
+export function getEffectiveAccountSyncUrl(): { url: string; source: SettingSource } {
+  const res = getEffectiveSetting('ACCOUNT_SYNC_API_URL');
+  return {
+    url: res.value.replace(/\/+$/, ''),
+    source: res.source,
+  };
+}
+
+export function getEffectiveAccountSyncTimeoutMs(): number {
+  const res = getEffectiveSetting('ACCOUNT_SYNC_TIMEOUT_MS');
+  const num = Number(res.value);
+  if (!Number.isFinite(num) || num < 3000 || num > 60000) return 15_000;
+  return Math.round(num);
+}
+
+export function isIpCheckEnabled(): boolean {
+  const res = getEffectiveSetting('IP_CHECK_ENABLED');
+  return res.value.toLowerCase() !== 'false' && res.value !== '0';
+}
+
 export function getEffectiveDefaultScanGroup(): string {
   const res = getEffectiveSetting('DEFAULT_SCAN_GROUP');
   return res.value || 'SEO/Pub';
@@ -301,7 +404,6 @@ export function listSettingsPayload() {
       };
     }
 
-    // Non-secret model/runtime display values (read-only)
     const activeEntries = keysToCheck
       .map((k) => ({ k, v: (process.env[k] || '').trim() }))
       .filter((x) => x.v.length > 0);
@@ -313,7 +415,9 @@ export function listSettingsPayload() {
           ? '/linklen/ (mặc định)'
           : def.key === 'PORT'
             ? '3000 (mặc định)'
-            : null;
+            : def.key === 'ADMIN_USERNAME'
+              ? 'admin (mặc định nếu đặt ADMIN_PASSWORD)'
+              : null;
 
     return {
       key: def.key,
@@ -329,6 +433,15 @@ export function listSettingsPayload() {
   });
 
   const envTemplate = [
+    '# Auth & Emergency Admin (server-side only, optional)',
+    'ADMIN_USERNAME=admin',
+    'ADMIN_PASSWORD=',
+    'IP_CHECK_ENABLED=true',
+    '',
+    '# External Account Sync API (server-side only)',
+    'ACCOUNT_SYNC_API_URL=',
+    'ACCOUNT_SYNC_API_KEY=',
+    '',
     '# External M5 SEO & Domain Check API (server-side only)',
     'M5_API_BASE_URL=',
     'M5_CHECK_API_KEY=',
@@ -378,6 +491,15 @@ export async function updateNonSecretSettings(
 
     if (trimmed === '') {
       normalized.push({ key, value: '' });
+      continue;
+    }
+
+    if (def.type === 'boolean') {
+      const lowered = trimmed.toLowerCase();
+      if (!['true', 'false', '1', '0'].includes(lowered)) {
+        throw new Error(`${def.label} chỉ chấp nhận true hoặc false.`);
+      }
+      normalized.push({ key, value: lowered === 'true' || lowered === '1' ? 'true' : 'false' });
       continue;
     }
 

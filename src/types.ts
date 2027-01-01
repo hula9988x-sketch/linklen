@@ -33,12 +33,72 @@ export interface M5ConfigStatus {
   baseUrlSource?: SettingSource;
 }
 
+export type UserRole = 'admin' | 'editor' | 'viewer';
+export type IpApprovalStatus = 'approved' | 'pending' | 'rejected';
+
+export interface UserIpRecord {
+  id: number;
+  user_id: number;
+  ip_address: string;
+  status: IpApprovalStatus;
+  source: string;
+  note: string;
+  reviewed_by: number | null;
+  reviewed_at: string | null;
+  created_at: string;
+  username?: string;
+  display_name?: string;
+}
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  bypass_ip: boolean;
+  source: string;
+  external_id: string | null;
+  last_login_at: string | null;
+  last_login_ip: string | null;
+  created_at: string;
+  updated_at: string;
+  ips: UserIpRecord[];
+}
+
+export interface AuthStatusResponse {
+  needsSetup: boolean;
+  ipCheckEnabled: boolean;
+  clientIp: string;
+  envAdminConfigured: boolean;
+}
+
+export interface AccountSyncConfigStatus {
+  configured: boolean;
+  hasUrl: boolean;
+  hasApiKey: boolean;
+  urlHost: string | null;
+}
+
+export interface UsersListResponse {
+  users: AuthUser[];
+  pendingIps: UserIpRecord[];
+  syncConfig: AccountSyncConfigStatus;
+  ipCheckEnabled: boolean;
+}
+
+export const USER_ROLE_LABELS: Record<UserRole, string> = {
+  admin: 'Admin',
+  editor: 'Biên tập / QC',
+  viewer: 'Chỉ xem',
+};
+
 export interface EditableSettingItem {
   key: string;
   label: string;
   description: string;
-  group: 'M5 API' | 'Hệ thống';
-  type: 'url' | 'number' | 'text';
+  group: 'M5 API' | 'Đồng bộ User' | 'Bảo mật & Duyệt IP' | 'Hệ thống';
+  type: 'url' | 'number' | 'text' | 'boolean';
   placeholder: string;
   defaultValue: string;
   min?: number;
@@ -54,7 +114,7 @@ export interface ServerEnvItem {
   key: string;
   label: string;
   description: string;
-  group: 'M5 API' | 'AI Providers' | 'Runtime';
+  group: 'M5 API' | 'Đồng bộ User' | 'Auth' | 'AI Providers' | 'Runtime';
   kind: 'secret' | 'model' | 'runtime';
   configured: boolean;
   keyCount?: number;

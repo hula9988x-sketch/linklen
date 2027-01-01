@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api, withBase } from '../api.ts';
+import { api, fetchBlobWithAuth } from '../api.ts';
 import {
   safeHttpUrl,
   SITE_STATUS_LABELS,
@@ -42,6 +42,7 @@ export function InactiveReviewModal({
   });
   const [imgKey, setImgKey] = useState(() => Date.now());
   const [imgError, setImgError] = useState(false);
+  const [imgBlobUrl, setImgBlobUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [capturing, setCapturing] = useState(false);
 
@@ -49,8 +50,25 @@ export function InactiveReviewModal({
   const current = sites[safeIndex];
 
   useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
     setImgError(false);
-  }, [current?.id, imgKey]);
+    setImgBlobUrl(null);
+    if (!current?.id || !current?.screenshot_path) return;
+    void fetchBlobWithAuth(`/api/sites/${current.id}/screenshot?t=${imgKey}`)
+      .then((blob) => {
+        if (!active) return;
+        createdUrl = URL.createObjectURL(blob);
+        setImgBlobUrl(createdUrl);
+      })
+      .catch(() => {
+        if (active) setImgError(true);
+      });
+    return () => {
+      active = false;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [current?.id, current?.screenshot_path, imgKey]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -215,10 +233,10 @@ export function InactiveReviewModal({
 
         {/* Screenshot canvas */}
         <div className="flex-1 min-h-0 bg-slate-100 p-4 flex items-center justify-center overflow-auto">
-          {hasScreenshot ? (
+          {hasScreenshot && imgBlobUrl ? (
             <img
               key={`${current.id}-${imgKey}`}
-              src={withBase(`/api/sites/${current.id}/screenshot?t=${imgKey}`)}
+              src={imgBlobUrl}
               alt={`Ảnh chụp màn hình ${current.domain}`}
               onError={() => setImgError(true)}
               className="max-w-full max-h-[56vh] rounded-lg border border-slate-300 shadow-sm bg-white object-contain"

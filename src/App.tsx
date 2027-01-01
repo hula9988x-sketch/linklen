@@ -9,22 +9,34 @@ import {
   LayoutDashboard,
   Link2,
   Loader2,
+  LogOut,
   Menu,
   ScanSearch,
   Settings,
+  Users,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from './api.ts';
+import { api, setAuthToken, setOnUnauthorized } from './api.ts';
 import { HistoryTab } from './components/HistoryTab.tsx';
 import { LinksTab } from './components/LinksTab.tsx';
+import { LoginView } from './components/LoginView.tsx';
 import { OverviewTab } from './components/OverviewTab.tsx';
 import { ScanModal } from './components/ScanModal.tsx';
 import { SettingsTab } from './components/SettingsTab.tsx';
 import { SitesTab } from './components/SitesTab.tsx';
-import type { ActiveScanJob, AiStrategy, OverviewResponse, SiteRecord } from './types.ts';
+import { UsersTab } from './components/UsersTab.tsx';
+import {
+  USER_ROLE_LABELS,
+  type ActiveScanJob,
+  type AiStrategy,
+  type AuthStatusResponse,
+  type AuthUser,
+  type OverviewResponse,
+  type SiteRecord,
+} from './types.ts';
 
-type ActiveTab = 'overview' | 'sites' | 'banners' | 'backlinks' | 'history' | 'settings';
+type ActiveTab = 'overview' | 'sites' | 'banners' | 'backlinks' | 'history' | 'users' | 'settings';
 
 const NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -37,10 +49,16 @@ const NAV_ITEMS: Array<{
   { id: 'banners', label: 'Banner & QC', title: 'Link Banner & Quảng cáo', icon: ImageIcon },
   { id: 'backlinks', label: 'Backlink & Textlink', title: 'Backlink, Textlink & Affiliate', icon: Link2 },
   { id: 'history', label: 'Lịch sử quét', title: 'Lịch sử quét & Biến động', icon: History },
+  { id: 'users', label: 'User & Duyệt IP', title: 'Quản trị User, Phân quyền & Duyệt IP', icon: Users },
   { id: 'settings', label: 'Cài đặt', title: 'Cài đặt & Biến môi trường', icon: Settings },
 ];
 
 export default function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [currentIp, setCurrentIp] = useState<string>('');
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -114,7 +132,36 @@ export default function App() {
     return () => clearInterval(timer);
   }, [activeScanJob?.startedAt, activeScanJob?.kind]);
 
+  const loadAuthStatus = useCallback(async () => {
+    setAuthChecking(true);
+    try {
+      const st = await api.getAuthStatus();
+      setAuthStatus(st);
+      setCurrentIp(st.clientIp);
+    } catch {
+      setAuthStatus({
+        needsSetup: false,
+        ipCheckEnabled: true,
+        clientIp: '',
+        envAdminConfigured: false,
+      });
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setOnUnauthorized(() => {
+      setAuthToken(null);
+      setCurrentUser(null);
+      void loadAuthStatus();
+    });
+    void loadAuthStatus();
+    return () => setOnUnauthorized(null);
+  }, [loadAuthStatus]);
+
   const loadData = useCallback(async () => {
+    if (!currentUser) return;
     setLoading(true);
     try {
       const [ov, st] = await Promise.all([api.getOverview(), api.getSites()]);
@@ -126,11 +173,33 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [currentUser, notify]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    if (currentUser) {
+      void loadData();
+    }
+  }, [currentUser, loadData]);
+
+  const handleAuthenticated = useCallback((token: string, user: AuthUser, clientIp: string) => {
+    setAuthToken(token);
+    setCurrentUser(user);
+    setCurrentIp(clientIp);
+    setActiveTab('overview');
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // clear client session regardless
+    }
+    setAuthToken(null);
+    setCurrentUser(null);
+    setSites([]);
+    setOverview(null);
+    await loadAuthStatus();
+  }, [loadAuthStatus]);
 
   const getDomainLabel = (rawUrl?: string, siteId?: number) => {
     if (siteId) {
@@ -343,7 +412,27 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
-  const currentNav = NAV_ITEMS.find((item) => item.id === activeTab) || NAV_ITEMS[0];
+  const isAdmin = currentUser?.role === 'admin';
+  const canEdit = currentUser?.role === 'admin' || currentUser?.role === 'editor';
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.id === 'users' || item.id === 'settings') return isAdmin;
+    return true;
+  });
+
+  const currentNav = visibleNavItems.find((item) => item.id === activeTab) || visibleNavItems[0];
+
+  if (authChecking || !authStatus) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center gap-2 text-sm text-slate-600">
+        <Loader2 className="w-4 h-4 animate-spin text-teal-700" />
+        Đang kiểm tra trạng thái đăng nhập...
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <LoginView authStatus={authStatus} onAuthenticated={handleAuthenticated} />;
+  }
 
   const SidebarContent = (
     <div className="flex flex-col h-full bg-white border-r border-slate-200">
@@ -373,7 +462,7 @@ export default function App() {
 
       {/* Navigation */}
       <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Điều hướng chính">
-        {NAV_ITEMS.map((item) => {
+        {visibleNavItems.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
           return (
@@ -394,16 +483,38 @@ export default function App() {
         })}
       </nav>
 
-      {/* Compact Storage Summary */}
-      <div className="p-4 border-t border-slate-200 bg-slate-50/70 shrink-0">
-        <div className="flex items-center gap-2 text-xs font-medium text-slate-700">
-          <Database className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-          <span>Lưu trữ SQLite</span>
+      {/* Compact Storage & User Summary */}
+      <div className="p-4 border-t border-slate-200 bg-slate-50/70 shrink-0 space-y-3">
+        <div>
+          <div className="flex items-center gap-2 text-xs font-medium text-slate-700">
+            <Database className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            <span>Lưu trữ SQLite</span>
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+            <span className="font-mono font-medium text-slate-800">{overview?.kpi.total_sites ?? sites.length}</span> site ·{' '}
+            <span className="font-mono font-medium text-slate-800">{overview?.kpi.total_links ?? 0}</span> link ·{' '}
+            <span className="font-mono font-medium text-slate-800">{overview?.kpi.total_scans ?? 0}</span> lượt quét
+          </div>
         </div>
-        <div className="mt-1.5 text-[11px] text-slate-500 tabular-nums">
-          <span className="font-mono font-medium text-slate-800">{overview?.kpi.total_sites ?? sites.length}</span> site ·{' '}
-          <span className="font-mono font-medium text-slate-800">{overview?.kpi.total_links ?? 0}</span> link ·{' '}
-          <span className="font-mono font-medium text-slate-800">{overview?.kpi.total_scans ?? 0}</span> lượt quét
+
+        <div className="pt-2.5 border-t border-slate-200 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-slate-900 truncate">
+              {currentUser.display_name}
+            </div>
+            <div className="text-[10px] text-slate-500 font-mono truncate">
+              {USER_ROLE_LABELS[currentUser.role]}{currentIp ? ` · ${currentIp}` : ''}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            title="Đăng xuất"
+            aria-label="Đăng xuất"
+            className="p-1.5 text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors shrink-0"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
         </div>
       </div>
     </div>
@@ -449,32 +560,36 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              disabled={isAnyScanRunning}
-              onClick={() => openScanModal('html')}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Code2 className="w-3.5 h-3.5" />
-              Quét HTML
-            </button>
-            <button
-              type="button"
-              disabled={isAnyScanRunning}
-              onClick={() => openScanModal('url')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              {isAnyScanRunning ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <ScanSearch className="w-3.5 h-3.5" />
-              )}
-              {isAnyScanRunning && activeScanJob
-                ? activeScanJob.kind === 'batch' && activeScanJob.total
-                  ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}`
-                  : `Đang quét ${Math.round(activeScanJob.percent)}%`
-                : 'Quét site mới'}
-            </button>
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  disabled={isAnyScanRunning}
+                  onClick={() => openScanModal('html')}
+                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  Quét HTML
+                </button>
+                <button
+                  type="button"
+                  disabled={isAnyScanRunning}
+                  onClick={() => openScanModal('url')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isAnyScanRunning ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ScanSearch className="w-3.5 h-3.5" />
+                  )}
+                  {isAnyScanRunning && activeScanJob
+                    ? activeScanJob.kind === 'batch' && activeScanJob.total
+                      ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}`
+                      : `Đang quét ${Math.round(activeScanJob.percent)}%`
+                    : 'Quét site mới'}
+                </button>
+              </>
+            )}
           </div>
         </header>
 
@@ -576,7 +691,8 @@ export default function App() {
               onRefresh={loadData}
               onOpenHtmlForSite={(site) => openScanModal('html', site)}
               onViewLinksForSite={(siteId, mode) => handleNavigate(mode, siteId)}
-              onOpenSettings={() => handleNavigate('settings')}
+              onOpenSettings={isAdmin ? () => handleNavigate('settings') : undefined}
+              userRole={currentUser.role}
               onNotify={notify}
             />
           )}
@@ -604,7 +720,15 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'settings' && <SettingsTab onNotify={notify} />}
+          {activeTab === 'users' && isAdmin && (
+            <UsersTab
+              currentUserId={currentUser.id}
+              onOpenSettings={() => handleNavigate('settings')}
+              onNotify={notify}
+            />
+          )}
+
+          {activeTab === 'settings' && isAdmin && <SettingsTab onNotify={notify} />}
         </main>
       </div>
 
