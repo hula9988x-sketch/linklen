@@ -272,6 +272,35 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  updateSiteCrawlStatus: (
+    id: number,
+    payload: { crawl_status: import('./types.ts').CrawlStatus; crawl_reason?: string }
+  ) =>
+    requestJson<{ site: SiteRecord }>(`/api/sites/${id}/crawl-status`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  precheckSites: (payload: { siteIds: number[]; mode?: 'auto' | 'ai' | 'local' }) =>
+    requestJson<{
+      ok: boolean;
+      checkedCount: number;
+      readyCount: number;
+      notReadyCount: number;
+      aiCount: number;
+      localCount: number;
+      results: Array<{
+        id: number;
+        domain: string;
+        crawlStatus: 'ready' | 'not_ready';
+        reason: string;
+        method: 'ai' | 'local' | 'network';
+        httpStatus: number | null;
+        providerUsed?: string;
+      }>;
+    }>('/api/sites/precheck', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getM5Status: () => requestJson<import('./types.ts').M5ConfigStatus>('/api/m5/status'),
   getSettings: () => requestJson<import('./types.ts').SettingsResponse>('/api/settings'),
   updateSettings: (values: Record<string, string>) =>
@@ -409,7 +438,10 @@ export const api = {
         qs.set(k, String(v));
       }
     }
-    return requestJson<{ links: ExtractedLinkRecord[] }>(`/api/links?${qs.toString()}`);
+    return requestJson<{
+      links: ExtractedLinkRecord[];
+      summary?: import('./types.ts').LinksFilterSummary;
+    }>(`/api/links?${qs.toString()}`);
   },
 
   updateLink: (

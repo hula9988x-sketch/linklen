@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  Copy,
   Download,
   ExternalLink,
   GitBranch,
@@ -14,11 +15,13 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, fetchBlobWithAuth } from '../api.ts';
+import { copyLinesToClipboard } from '../utils/clipboard.ts';
 import {
   CATEGORY_LABELS,
   type ExtractedLinkRecord,
   formatShortDateTime,
   LINK_TYPE_LABELS,
+  type LinksFilterSummary,
   M5_MATCH_LABELS,
   PLACEMENT_LABELS,
   type RedirectHop,
@@ -70,6 +73,9 @@ export function LinksTab({
   const [linkTypeFilter, setLinkTypeFilter] = useState<string>('all');
   const [placementFilter, setPlacementFilter] = useState<string>('all');
   const [m5Filter, setM5Filter] = useState<string>('all');
+  const [redirectFilter, setRedirectFilter] = useState<string>('all');
+  const [userStatusFilter, setUserStatusFilter] = useState<string>('all');
+  const [summary, setSummary] = useState<LinksFilterSummary | null>(null);
   // Default BOTH Banner & QC and Backlink & Textlink to clean table view
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('table');
 
@@ -111,17 +117,30 @@ export function LinksTab({
         category: categoryFilter,
         link_type: linkTypeFilter,
         placement: placementFilter,
+        user_status: userStatusFilter !== 'all' ? userStatusFilter : undefined,
         internal_check_status: m5Filter !== 'all' ? m5Filter : undefined,
+        redirect_filter: redirectFilter !== 'all' ? redirectFilter : undefined,
         q: search.trim() || undefined,
         limit: 300,
       });
       setLinks(res.links);
+      if (res.summary) setSummary(res.summary);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Không thể tải danh sách liên kết', 'error');
     } finally {
       setLoading(false);
     }
-  }, [siteFilter, categoryFilter, linkTypeFilter, placementFilter, m5Filter, search, onNotify]);
+  }, [
+    siteFilter,
+    categoryFilter,
+    linkTypeFilter,
+    placementFilter,
+    userStatusFilter,
+    m5Filter,
+    redirectFilter,
+    search,
+    onNotify,
+  ]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -385,7 +404,11 @@ export function LinksTab({
           className="text-left hover:underline group"
           title={`Xem chi tiết chuỗi redirect (${hopCount} bước)`}
         >
-          <div className="flex items-center gap-1 text-[11px] font-mono text-teal-800 font-medium">
+          <div
+            className={`flex items-center gap-1 text-[11px] font-mono font-medium ${
+              hopCount > 2 ? 'text-red-700' : hopCount >= 2 ? 'text-amber-700' : 'text-teal-800'
+            }`}
+          >
             <GitBranch className="w-3 h-3 shrink-0" />
             <span>{hopCount} redirect</span>
             <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
@@ -488,6 +511,39 @@ export function LinksTab({
 
             <button
               type="button"
+              disabled={targetLinks.length === 0}
+              onClick={() => {
+                void copyLinesToClipboard(targetLinks.map((l) => l.target_url)).then((res) => {
+                  if (res.ok) onNotify(`Đã copy ${res.count} link đích vào clipboard.`, 'success');
+                  else onNotify('Không thể copy vào clipboard.', 'error');
+                });
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title="Copy các URL đích đã chọn (hoặc đang lọc)"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Copy link ({targetLinks.length})
+            </button>
+
+            <button
+              type="button"
+              disabled={targetLinks.length === 0}
+              onClick={() => {
+                const domains = targetLinks.map((l) => l.final_domain || l.target_domain);
+                void copyLinesToClipboard(domains).then((res) => {
+                  if (res.ok) onNotify(`Đã copy ${res.count} domain vào clipboard.`, 'success');
+                  else onNotify('Không thể copy vào clipboard.', 'error');
+                });
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title="Copy danh sách domain cuối/đích (không trùng lặp)"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Copy domain
+            </button>
+
+            <button
+              type="button"
               onClick={() => void handleDownloadCsv()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
@@ -497,14 +553,14 @@ export function LinksTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-          <div className="relative">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2.5">
+          <div className="relative xl:col-span-2">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Tìm brand, URL đích, anchor..."
+              placeholder="Tìm brand, URL đích, domain cuối, anchor..."
               className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
             />
           </div>
@@ -534,6 +590,34 @@ export function LinksTab({
           </select>
 
           <select
+            value={redirectFilter}
+            onChange={(e) => setRedirectFilter(e.target.value)}
+            className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
+          >
+            <option value="all">Mọi Redirect</option>
+            <option value="gt2">Redirect &gt; 2 lần</option>
+            <option value="gte2">Redirect ≥ 2 lần</option>
+            <option value="gte1">Có redirect (≥ 1)</option>
+            <option value="zero">Không redirect (0)</option>
+            <option value="changed_domain">Đổi domain cuối</option>
+            <option value="external_after_redirect">Domain cuối sai (M5)</option>
+            <option value="unchecked">Chưa check redirect</option>
+          </select>
+
+          <select
+            value={userStatusFilter}
+            onChange={(e) => setUserStatusFilter(e.target.value)}
+            className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
+          >
+            <option value="all">Mọi trạng thái</option>
+            {Object.entries(USER_STATUS_LABELS).map(([k, label]) => (
+              <option key={k} value={k}>
+                {label}
+              </option>
+            ))}
+          </select>
+
+          <select
             value={linkTypeFilter}
             onChange={(e) => setLinkTypeFilter(e.target.value)}
             className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
@@ -544,11 +628,82 @@ export function LinksTab({
             <option value="sponsored">Sponsored</option>
             <option value="ugc">UGC</option>
           </select>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+          <span className="text-[11px] text-slate-400 mr-0.5">Lọc nhanh:</span>
+
+          <button
+            type="button"
+            onClick={() => setRedirectFilter((cur) => (cur === 'gt2' ? 'all' : 'gt2'))}
+            className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+              redirectFilter === 'gt2'
+                ? 'bg-red-50 text-red-700 border-red-300'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Redirect &gt; 2 lần{summary ? ` (${summary.redirectGt2})` : ''}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setRedirectFilter((cur) =>
+                cur === 'external_after_redirect' ? 'all' : 'external_after_redirect'
+              )
+            }
+            className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+              redirectFilter === 'external_after_redirect'
+                ? 'bg-red-50 text-red-700 border-red-300'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Domain cuối sai (M5){summary ? ` (${summary.m5Fail})` : ''}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setRedirectFilter((cur) => (cur === 'changed_domain' ? 'all' : 'changed_domain'))
+            }
+            className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+              redirectFilter === 'changed_domain'
+                ? 'bg-amber-50 text-amber-800 border-amber-300'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Đổi domain cuối{summary ? ` (${summary.changedDomain})` : ''}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setUserStatusFilter((cur) => (cur === 'check' ? 'all' : 'check'))}
+            className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+              userStatusFilter === 'check'
+                ? 'bg-amber-50 text-amber-800 border-amber-300'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Cần kiểm tra{summary ? ` (${summary.userCheck})` : ''}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setM5Filter((cur) => (cur === 'pending' ? 'all' : 'pending'))}
+            className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+              m5Filter === 'pending'
+                ? 'bg-teal-50 text-teal-800 border-teal-300'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            Chưa check M5{summary ? ` (${summary.m5Pending})` : ''}
+          </button>
 
           <select
             value={placementFilter}
             onChange={(e) => setPlacementFilter(e.target.value)}
-            className="px-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
+            aria-label="Vị trí đặt"
+            className="ml-auto px-2.5 py-1 text-[11px] bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-teal-600"
           >
             <option value="all">Mọi vị trí đặt</option>
             {Object.entries(PLACEMENT_LABELS).map(([k, label]) => (
@@ -557,6 +712,30 @@ export function LinksTab({
               </option>
             ))}
           </select>
+
+          {(search ||
+            siteFilter !== 'all' ||
+            m5Filter !== 'all' ||
+            redirectFilter !== 'all' ||
+            userStatusFilter !== 'all' ||
+            linkTypeFilter !== 'all' ||
+            placementFilter !== 'all') && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setSiteFilter('all');
+                setM5Filter('all');
+                setRedirectFilter('all');
+                setUserStatusFilter('all');
+                setLinkTypeFilter('all');
+                setPlacementFilter('all');
+              }}
+              className="px-2 py-1 text-[11px] text-slate-500 hover:text-slate-900 underline whitespace-nowrap"
+            >
+              Xóa bộ lọc
+            </button>
+          )}
         </div>
       </div>
 

@@ -1,6 +1,7 @@
-import { ArrowRightLeft, ExternalLink, Loader2, Play, Search } from 'lucide-react';
+import { ArrowRightLeft, Copy, ExternalLink, Loader2, Play, Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api.ts';
+import { copyLinesToClipboard } from '../utils/clipboard.ts';
 import {
   AI_PROVIDER_LABELS,
   CATEGORY_LABELS,
@@ -68,7 +69,8 @@ export function HistoryTab({
       return (
         sc.domain.toLowerCase().includes(q) ||
         sc.site_name.toLowerCase().includes(q) ||
-        (sc.ai_summary || '').toLowerCase().includes(q)
+        (sc.ai_summary || '').toLowerCase().includes(q) ||
+        (sc.error_message || '').toLowerCase().includes(q)
       );
     });
   }, [scans, search, statusFilter]);
@@ -136,21 +138,37 @@ export function HistoryTab({
                 Chọn site để quét lại đồng loạt hoặc nhấn vào lượt quét để xem biến động thêm/gỡ link.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={isAnyScanRunning || targetSites.length === 0}
-              onClick={() => void onScanSites(targetSites)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
-            >
-              {isAnyScanRunning ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Play className="w-3.5 h-3.5" />
-              )}
-              {selectedSiteIds.size > 0
-                ? `Quét lại đã chọn (${targetSites.length})`
-                : `Quét theo bộ lọc (${targetSites.length})`}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={targetSites.length === 0}
+                onClick={() => {
+                  void copyLinesToClipboard(targetSites.map((s) => s.domain)).then((res) => {
+                    if (res.ok) onNotify(`Đã copy ${res.count} domain vào clipboard.`, 'success');
+                    else onNotify('Không thể copy vào clipboard.', 'error');
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg whitespace-nowrap shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copy domain ({targetSites.length})
+              </button>
+              <button
+                type="button"
+                disabled={isAnyScanRunning || targetSites.length === 0}
+                onClick={() => void onScanSites(targetSites)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+              >
+                {isAnyScanRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                {selectedSiteIds.size > 0
+                  ? `Quét lại đã chọn (${targetSites.length})`
+                  : `Quét theo bộ lọc (${targetSites.length})`}
+              </button>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer mr-1">

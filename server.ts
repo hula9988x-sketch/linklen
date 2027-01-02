@@ -64,6 +64,7 @@ import {
   resetNonSecretSetting,
   updateNonSecretSettings,
 } from './server/settings.ts';
+import { precheckSiteContent } from './server/contentCheck.ts';
 import { assertSafePublicUrl, fetchPublicHtml } from './server/ssrf.ts';
 
 function getCliFlag(flag: string): string | undefined {
@@ -206,6 +207,16 @@ const UserIpPatchSchema = z.object({
 const SiteQcSchema = z.object({
   qc_status: z.enum(['pending', 'pass', 'fail', 'check']).optional(),
   qc_note: z.string().max(500).optional(),
+});
+
+const SiteCrawlStatusSchema = z.object({
+  crawl_status: z.enum(['pending', 'ready', 'not_ready']),
+  crawl_reason: z.string().max(300).optional(),
+});
+
+const SitePrecheckSchema = z.object({
+  siteIds: z.array(z.number().int().positive()).min(1).max(60),
+  mode: z.enum(['auto', 'ai', 'local']).optional().default('auto'),
 });
 
 const M5SyncSchema = z.object({
@@ -1198,6 +1209,123 @@ app.patch('/api/sites/:id/qc', (req, res) => {
   return res.json({ site: updated });
 });
 
+// 2b2b. Manual override for pre-crawl content readiness status
+app.patch('/api/sites/:id/crawl-status', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'ID website không hợp lệ' });
+  }
+  const parsed = SiteCrawlStatusSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Trạng thái sẵn sàng crawl không hợp lệ' });
+  }
+  const existing = db.prepare('SELECT id, crawl_reason FROM sites WHERE id = ?').get(id) as
+    | { id: number; crawl_reason: string }
+    | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Không tìm thấy website' });
+  }
+  const nextStatus = parsed.data.crawl_status;
+  const nextReason =
+    parsed.data.crawl_reason !== undefined
+      ? parsed.data.crawl_reason.trim()
+      : nextStatus === 'ready'
+        ? 'Xác nhận thủ công: Ready to crawl'
+        : nextStatus === 'not_ready'
+          ? 'Xác nhận thủ công: Không sẵn sàng'
+          : '';
+  const now = new Date().toISOString();
+  db.prepare(
+    'UPDATE sites SET crawl_status = ?, crawl_reason = ?, crawl_checked_at = ? WHERE id = ?'
+  ).run(nextStatus, nextReason.slice(0, 260), nextStatus === 'pending' ? null : now, id);
+  const updated = db.prepare('SELECT * FROM sites WHERE id = ?').get(id);
+  return res.json({ site: updated });
+});
+
+// 2b2c. Batch zero-cost content pre-check (local analysis + optional free-tier AI)
+app.post('/api/sites/precheck', async (req, res) => {
+  const parsed = SitePrecheckSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Danh sách site kiểm tra không hợp lệ (tối đa 60 site/lượt)' });
+  }
+  const uniqueIds = Array.from(new Set(parsed.data.siteIds));
+  const mode = parsed.data.mode;
+  const placeholders = uniqueIds.map(() => '?').join(',');
+  const siteRows = db
+    .prepare(`SELECT id, domain, url FROM sites WHERE id IN (${placeholders})`)
+    .all(...uniqueIds) as Array<{ id: number; domain: string; url: string }>;
+
+  const updateStmt = db.prepare(
+    `UPDATE sites
+     SET crawl_status = ?,
+         crawl_reason = ?,
+         crawl_checked_at = ?,
+         last_http_status = COALESCE(?, last_http_status),
+         last_error = CASE
+           WHEN ? = 'network' THEN ?
+           WHEN ? = 'ready' AND (last_error LIKE 'DNS_%' OR last_error LIKE 'ERR_%' OR last_error LIKE 'Không thể truy cập%') THEN NULL
+           ELSE last_error
+         END
+     WHERE id = ?`
+  );
+
+  const results: Array<{
+    id: number;
+    domain: string;
+    crawlStatus: 'ready' | 'not_ready';
+    reason: string;
+    method: 'ai' | 'local' | 'network';
+    httpStatus: number | null;
+    providerUsed?: string;
+  }> = [];
+
+  let cursor = 0;
+  const concurrency = Math.min(5, siteRows.length);
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (cursor < siteRows.length) {
+      const site = siteRows[cursor++];
+      const outcome = await precheckSiteContent(site.url, mode);
+      const now = new Date().toISOString();
+      const shortReason = outcome.reason.slice(0, 260);
+      updateStmt.run(
+        outcome.crawlStatus,
+        shortReason,
+        now,
+        outcome.httpStatus,
+        outcome.method,
+        shortReason,
+        outcome.crawlStatus,
+        site.id
+      );
+      results.push({
+        id: site.id,
+        domain: site.domain,
+        crawlStatus: outcome.crawlStatus,
+        reason: outcome.reason,
+        method: outcome.method,
+        httpStatus: outcome.httpStatus,
+        providerUsed: outcome.providerUsed,
+      });
+    }
+  });
+  await Promise.all(workers);
+
+  const readyCount = results.filter((r) => r.crawlStatus === 'ready').length;
+  const notReadyCount = results.filter((r) => r.crawlStatus === 'not_ready').length;
+  const aiCount = results.filter((r) => r.method === 'ai').length;
+  const localCount = results.filter((r) => r.method === 'local').length;
+
+  return res.json({
+    ok: true,
+    checkedCount: results.length,
+    readyCount,
+    notReadyCount,
+    aiCount,
+    localCount,
+    results,
+  });
+});
+
 // 2b3. Settings screen APIs (non-secret overrides in SQLite; secrets remain read-only server env)
 app.get('/api/settings', (_req, res) => {
   res.json(listSettingsPayload());
@@ -1569,10 +1697,12 @@ app.post('/api/sites/bulk-check', async (req, res) => {
     try {
       fetched = await fetchPublicHtml(site.url);
     } catch (err) {
-      const reason = `Không thể truy cập: ${err instanceof Error ? err.message : 'lỗi kết nối'}`;
+      const rawMsg = err instanceof Error ? err.message : 'lỗi kết nối';
+      const reason = /^(DNS_|ERR_)/.test(rawMsg) ? rawMsg : `Không thể truy cập: ${rawMsg}`;
+      const nowCheck = new Date().toISOString();
       db.prepare(
-        `UPDATE sites SET last_status = 'error', inactive_reason = NULL, last_http_status = NULL, last_error = ? WHERE id = ?`
-      ).run(reason.slice(0, 260), site.id);
+        `UPDATE sites SET last_status = 'error', crawl_status = 'not_ready', crawl_reason = ?, crawl_checked_at = ?, inactive_reason = NULL, last_http_status = NULL, last_error = ? WHERE id = ?`
+      ).run(reason.slice(0, 260), nowCheck, reason.slice(0, 260), site.id);
       return {
         id: site.id,
         domain: site.domain,
@@ -1625,9 +1755,10 @@ app.post('/api/sites/bulk-check', async (req, res) => {
     });
 
     if (!aiCheck.ok || !aiCheck.hasContent) {
+      const nowCheck = new Date().toISOString();
       db.prepare(
-        `UPDATE sites SET last_status = 'error', last_http_status = ?, last_error = ?, inactive_reason = NULL WHERE id = ?`
-      ).run(fetched.httpStatus, aiCheck.reason.slice(0, 260), site.id);
+        `UPDATE sites SET last_status = 'error', crawl_status = 'not_ready', crawl_reason = ?, crawl_checked_at = ?, last_http_status = ?, last_error = ?, inactive_reason = NULL WHERE id = ?`
+      ).run(aiCheck.reason.slice(0, 260), nowCheck, fetched.httpStatus, aiCheck.reason.slice(0, 260), site.id);
       return {
         id: site.id,
         domain: site.domain,
@@ -1643,9 +1774,10 @@ app.post('/api/sites/bulk-check', async (req, res) => {
 
     // Site has real content -> preserve 'ok' if previously scanned, else set 'pending' ready to scan
     const nextStatus: SiteStatus = site.last_status === 'ok' ? 'ok' : 'pending';
+    const nowCheck = new Date().toISOString();
     db.prepare(
-      `UPDATE sites SET last_status = ?, last_http_status = ?, inactive_reason = NULL, last_error = NULL WHERE id = ?`
-    ).run(nextStatus, fetched.httpStatus, site.id);
+      `UPDATE sites SET last_status = ?, crawl_status = 'ready', crawl_reason = ?, crawl_checked_at = ?, last_http_status = ?, inactive_reason = NULL, last_error = NULL WHERE id = ?`
+    ).run(nextStatus, aiCheck.reason.slice(0, 260), nowCheck, fetched.httpStatus, site.id);
 
     return {
       id: site.id,
@@ -2064,29 +2196,36 @@ app.get('/api/links', (req, res) => {
     const userStatus = typeof req.query.user_status === 'string' ? req.query.user_status : '';
     const internalCheckStatus =
       typeof req.query.internal_check_status === 'string' ? req.query.internal_check_status : '';
+    const redirectFilter =
+      typeof req.query.redirect_filter === 'string' ? req.query.redirect_filter : '';
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 250));
 
-    const where: string[] = [];
-    const args: unknown[] = [];
+    // Base scope for quick-filter summary counts
+    const baseWhere: string[] = [];
+    const baseArgs: unknown[] = [];
 
     if (scope === 'latest') {
-      where.push('l.is_latest = 1');
+      baseWhere.push('l.is_latest = 1');
     }
     if (siteId && Number.isInteger(siteId) && siteId > 0) {
-      where.push('l.site_id = ?');
-      args.push(siteId);
+      baseWhere.push('l.site_id = ?');
+      baseArgs.push(siteId);
     }
     if (category === 'banners_group') {
-      where.push("l.category IN ('banner', 'iframe_ad')");
+      baseWhere.push("l.category IN ('banner', 'iframe_ad')");
     } else if (category === 'backlinks_group') {
-      where.push("l.category IN ('backlink', 'textlink', 'affiliate', 'internal_promo')");
+      baseWhere.push("l.category IN ('backlink', 'textlink', 'affiliate', 'internal_promo')");
     } else if (
       ['banner', 'textlink', 'backlink', 'affiliate', 'iframe_ad', 'internal_promo'].includes(category)
     ) {
-      where.push('l.category = ?');
-      args.push(category);
+      baseWhere.push('l.category = ?');
+      baseArgs.push(category);
     }
+
+    const where: string[] = [...baseWhere];
+    const args: unknown[] = [...baseArgs];
+
     if (['dofollow', 'nofollow', 'sponsored', 'ugc'].includes(linkType)) {
       where.push('l.link_type = ?');
       args.push(linkType);
@@ -2115,13 +2254,52 @@ app.get('/api/links', (req, res) => {
       where.push('l.internal_check_status = ?');
       args.push(internalCheckStatus);
     }
+    if (redirectFilter === 'gt2') {
+      where.push('COALESCE(l.redirect_count, 0) > 2');
+    } else if (redirectFilter === 'gte2') {
+      where.push('COALESCE(l.redirect_count, 0) >= 2');
+    } else if (redirectFilter === 'gte1') {
+      where.push('COALESCE(l.redirect_count, 0) >= 1');
+    } else if (redirectFilter === 'zero') {
+      where.push('l.redirect_checked_at IS NOT NULL AND COALESCE(l.redirect_count, 0) = 0');
+    } else if (redirectFilter === 'changed_domain') {
+      where.push(
+        "l.redirect_checked_at IS NOT NULL AND l.final_domain IS NOT NULL AND l.final_domain != '' AND LOWER(l.final_domain) != LOWER(l.target_domain)"
+      );
+    } else if (redirectFilter === 'external_after_redirect') {
+      where.push("l.redirect_checked_at IS NOT NULL AND l.internal_check_status = 'external'");
+    } else if (redirectFilter === 'unchecked') {
+      where.push('l.redirect_checked_at IS NULL');
+    }
     if (q) {
       const like = `%${q}%`;
       where.push(
-        '(l.target_url LIKE ? OR l.target_domain LIKE ? OR l.anchor_text LIKE ? OR l.brand_name LIKE ? OR s.domain LIKE ? OR l.user_note LIKE ?)'
+        '(l.target_url LIKE ? OR l.target_domain LIKE ? OR l.final_domain LIKE ? OR l.final_url LIKE ? OR l.anchor_text LIKE ? OR l.brand_name LIKE ? OR s.domain LIKE ? OR l.user_note LIKE ?)'
       );
-      args.push(like, like, like, like, like, like);
+      args.push(like, like, like, like, like, like, like, like);
     }
+
+    const baseWhereSql = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
+    const summaryRow = db
+      .prepare(
+        `SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN COALESCE(l.redirect_count, 0) > 2 THEN 1 ELSE 0 END) AS redirectGt2,
+          SUM(CASE WHEN l.redirect_checked_at IS NOT NULL AND l.internal_check_status = 'external' THEN 1 ELSE 0 END) AS m5Fail,
+          SUM(CASE WHEN l.redirect_checked_at IS NOT NULL AND l.final_domain IS NOT NULL AND l.final_domain != '' AND LOWER(l.final_domain) != LOWER(l.target_domain) THEN 1 ELSE 0 END) AS changedDomain,
+          SUM(CASE WHEN l.user_status = 'check' THEN 1 ELSE 0 END) AS userCheck,
+          SUM(CASE WHEN l.internal_check_status = 'pending' THEN 1 ELSE 0 END) AS m5Pending
+         FROM extracted_links l
+         ${baseWhereSql}`
+      )
+      .get(...baseArgs) as {
+      total: number;
+      redirectGt2: number | null;
+      m5Fail: number | null;
+      changedDomain: number | null;
+      userCheck: number | null;
+      m5Pending: number | null;
+    };
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = db
@@ -2135,7 +2313,17 @@ app.get('/api/links', (req, res) => {
       )
       .all(...args, limit);
 
-    res.json({ links: rows });
+    res.json({
+      links: rows,
+      summary: {
+        total: summaryRow.total || 0,
+        redirectGt2: summaryRow.redirectGt2 || 0,
+        m5Fail: summaryRow.m5Fail || 0,
+        changedDomain: summaryRow.changedDomain || 0,
+        userCheck: summaryRow.userCheck || 0,
+        m5Pending: summaryRow.m5Pending || 0,
+      },
+    });
   } catch (err) {
     console.error('Links query error:', err);
     res.status(500).json({ error: 'Không thể tải danh sách liên kết' });

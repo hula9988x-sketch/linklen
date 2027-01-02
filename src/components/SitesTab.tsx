@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Copy,
   ExternalLink,
   Eye,
   GitBranch,
@@ -14,19 +15,24 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api.ts';
+import { copyLinesToClipboard } from '../utils/clipboard.ts';
 import type {
   ActiveScanJob,
+  CrawlStatus,
   M5ConfigStatus,
   QcStatus,
   SiteRecord,
   SiteStatus,
 } from '../types.ts';
 import {
+  CRAWL_STATUS_LABELS,
   formatRelativeTime,
   QC_STATUS_LABELS,
   SITE_STATUS_LABELS,
@@ -75,6 +81,7 @@ export function SitesTab({
   const [picFilter, setPicFilter] = useState<string>('all');
   const [m5StatusFilter, setM5StatusFilter] = useState<string>('all');
   const [qcStatusFilter, setQcStatusFilter] = useState<string>('all');
+  const [crawlStatusFilter, setCrawlStatusFilter] = useState<string>('all');
   const [page, setPage] = useState(1);
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -83,6 +90,14 @@ export function SitesTab({
   const [replacingM5, setReplacingM5] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [checkingM5, setCheckingM5] = useState(false);
+  const [prechecking, setPrechecking] = useState(false);
+  const [precheckProgress, setPrecheckProgress] = useState<{
+    current: number;
+    total: number;
+    ready: number;
+    notReady: number;
+  } | null>(null);
+  const precheckStopRef = useRef(false);
 
   const [addOpen, setAddOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
@@ -100,6 +115,7 @@ export function SitesTab({
   const [bulkCheckWithAi, setBulkCheckWithAi] = useState(true);
   const [saving, setSaving] = useState(false);
   const [updatingStatusId, setUpdatingStatusId] = useState<number | null>(null);
+  const [updatingCrawlId, setUpdatingCrawlId] = useState<number | null>(null);
   const [updatingQcId, setUpdatingQcId] = useState<number | null>(null);
   const [draftQcNotes, setDraftQcNotes] = useState<Record<number, string>>({});
 
@@ -155,6 +171,9 @@ export function SitesTab({
 
   const inactiveSites = sites.filter((s) => s.last_status === 'inactive');
   const errorSites = sites.filter((s) => s.last_status === 'error');
+  const readyCrawlCount = sites.filter((s) => (s.crawl_status || 'pending') === 'ready').length;
+  const notReadyCrawlCount = sites.filter((s) => (s.crawl_status || 'pending') === 'not_ready').length;
+  const pendingCrawlCount = sites.length - readyCrawlCount - notReadyCrawlCount;
 
   const filtered = useMemo(() => {
     return sites.filter((s) => {
@@ -163,6 +182,7 @@ export function SitesTab({
       if (picFilter !== 'all' && (s.m5_pic || '') !== picFilter) return false;
       if (m5StatusFilter !== 'all' && (s.m5_status || '') !== m5StatusFilter) return false;
       if (qcStatusFilter !== 'all' && (s.qc_status || 'pending') !== qcStatusFilter) return false;
+      if (crawlStatusFilter !== 'all' && (s.crawl_status || 'pending') !== crawlStatusFilter) return false;
       const q = search.trim().toLowerCase();
       if (!q) return true;
       return (
@@ -171,14 +191,16 @@ export function SitesTab({
         s.group_name.toLowerCase().includes(q) ||
         (s.m5_brand || '').toLowerCase().includes(q) ||
         (s.m5_pic || '').toLowerCase().includes(q) ||
-        (s.qc_note || '').toLowerCase().includes(q)
+        (s.qc_note || '').toLowerCase().includes(q) ||
+        (s.crawl_reason || '').toLowerCase().includes(q) ||
+        (s.last_error || '').toLowerCase().includes(q)
       );
     });
-  }, [sites, statusFilter, brandFilter, picFilter, m5StatusFilter, qcStatusFilter, search]);
+  }, [sites, statusFilter, brandFilter, picFilter, m5StatusFilter, qcStatusFilter, crawlStatusFilter, search]);
 
   useEffect(() => {
     setPage(1);
-  }, [search, statusFilter, brandFilter, picFilter, m5StatusFilter, qcStatusFilter]);
+  }, [search, statusFilter, brandFilter, picFilter, m5StatusFilter, qcStatusFilter, crawlStatusFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -193,6 +215,15 @@ export function SitesTab({
   const targetBatchSites = selectedIds.size > 0
     ? sites.filter((s) => selectedIds.has(s.id))
     : filtered;
+  const readyTargetSites = useMemo(
+    () => targetBatchSites.filter((s) => (s.crawl_status || 'pending') === 'ready'),
+    [targetBatchSites]
+  );
+  const precheckTargetSites = useMemo(() => {
+    if (selectedIds.size > 0) return targetBatchSites;
+    const pendingInFilter = filtered.filter((s) => (s.crawl_status || 'pending') === 'pending');
+    return pendingInFilter.length > 0 ? pendingInFilter : filtered;
+  }, [selectedIds.size, targetBatchSites, filtered]);
 
   const toggleSelectAllFiltered = () => {
     setSelectedIds((prev) => {
@@ -231,8 +262,54 @@ export function SitesTab({
   };
 
   const handleScanTarget = () => {
-    if (targetBatchSites.length === 0 || isAnyScanRunning) return;
-    void onScanAll(targetBatchSites);
+    if (isAnyScanRunning) return;
+    if (readyTargetSites.length === 0) {
+      onNotify(
+        'Chưa có site nào ở trạng thái "Ready to crawl". Hãy bấm "Check nội dung" hoặc chỉnh thủ công sang Ready trước khi quét hàng loạt.',
+        'error'
+      );
+      return;
+    }
+    void onScanAll(readyTargetSites);
+  };
+
+  const handlePrecheckTarget = async () => {
+    if (prechecking || precheckTargetSites.length === 0) return;
+    precheckStopRef.current = false;
+    setPrechecking(true);
+    const total = precheckTargetSites.length;
+    const CHUNK = 20;
+    let checked = 0;
+    let ready = 0;
+    let notReady = 0;
+    let aiCount = 0;
+    setPrecheckProgress({ current: 0, total, ready: 0, notReady: 0 });
+    try {
+      for (let i = 0; i < total; i += CHUNK) {
+        if (precheckStopRef.current) break;
+        const batchIds = precheckTargetSites.slice(i, i + CHUNK).map((s) => s.id);
+        const res = await api.precheckSites({ siteIds: batchIds, mode: 'auto' });
+        checked += res.checkedCount;
+        ready += res.readyCount;
+        notReady += res.notReadyCount;
+        aiCount += res.aiCount;
+        setPrecheckProgress({ current: checked, total, ready, notReady });
+        if ((i / CHUNK) % 2 === 1 || i + CHUNK >= total) {
+          await onRefresh();
+        }
+      }
+      onNotify(
+        `${precheckStopRef.current ? 'Đã dừng kiểm tra' : 'Hoàn tất kiểm tra nội dung'} (${checked}/${total} site): ${ready} Ready to crawl, ${notReady} Not ready${aiCount ? ` (${aiCount} dùng AI miễn phí)` : ' (phân tích 0đ cục bộ)'}.`,
+        'success'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kiểm tra nội dung thất bại', 'error');
+    } finally {
+      setPrechecking(false);
+      setPrecheckProgress(null);
+      precheckStopRef.current = false;
+    }
   };
 
   const handleSyncM5 = async () => {
@@ -395,6 +472,19 @@ export function SitesTab({
     }
   };
 
+  const handleCrawlStatusChange = async (siteId: number, crawl_status: CrawlStatus) => {
+    setUpdatingCrawlId(siteId);
+    try {
+      await api.updateSiteCrawlStatus(siteId, { crawl_status });
+      onNotify(`Đã cập nhật: ${CRAWL_STATUS_LABELS[crawl_status]}`, 'success');
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Cập nhật trạng thái crawl thất bại', 'error');
+    } finally {
+      setUpdatingCrawlId(null);
+    }
+  };
+
   const handleQcStatusChange = async (siteId: number, qc_status: QcStatus) => {
     setUpdatingQcId(siteId);
     try {
@@ -547,6 +637,17 @@ export function SitesTab({
             </select>
 
             <select
+              value={crawlStatusFilter}
+              onChange={(e) => setCrawlStatusFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">Mọi nội dung ({sites.length})</option>
+              <option value="ready">Ready to crawl ({readyCrawlCount})</option>
+              <option value="not_ready">Not ready ({notReadyCrawlCount})</option>
+              <option value="pending">Chưa check nội dung ({pendingCrawlCount})</option>
+            </select>
+
+            <select
               value={qcStatusFilter}
               onChange={(e) => setQcStatusFilter(e.target.value)}
               className="px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-600"
@@ -650,10 +751,37 @@ export function SitesTab({
                 Thêm site
               </button>
 
+              {prechecking ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    precheckStopRef.current = true;
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  Dừng ({precheckProgress?.current ?? 0}/{precheckProgress?.total ?? 0})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handlePrecheckTarget()}
+                  disabled={isAnyScanRunning || replacingM5 || precheckTargetSites.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  title="Phân tích miễn phí (cục bộ + AI free nếu mơ hồ) để đánh dấu Ready to crawl / Not ready"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {selectedIds.size > 0
+                    ? `Check nội dung (${precheckTargetSites.length})`
+                    : `Check nội dung (${precheckTargetSites.length})`}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleScanTarget}
-                disabled={isAnyScanRunning || targetBatchSites.length === 0}
+                disabled={isAnyScanRunning || prechecking || readyTargetSites.length === 0}
+                title="Chỉ quét banner & backlink cho các site có trạng thái Ready to crawl"
                 className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 {isAnyScanRunning ? (
@@ -664,30 +792,64 @@ export function SitesTab({
                 {batchRunning && activeScanJob?.total
                   ? `Đang quét ${activeScanJob.current}/${activeScanJob.total}...`
                   : selectedIds.size > 0
-                    ? `Quét đã chọn (${selectedIds.size})`
-                    : `Quét theo bộ lọc (${filtered.length})`}
+                    ? `Quét Ready (${readyTargetSites.length})`
+                    : `Quét Ready (${readyTargetSites.length})`}
               </button>
             </div>
           )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-100">
-          <span className="tabular-nums">
-            Hiển thị <span className="font-mono font-medium text-slate-800">{filtered.length}</span> / {sites.length} site
+          <span className="tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>
+              Hiển thị <span className="font-mono font-medium text-slate-800">{filtered.length}</span> / {sites.length} site
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="text-emerald-700 font-medium">Ready: {readyCrawlCount}</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-amber-700 font-medium">Not ready: {notReadyCrawlCount}</span>
+            <span aria-hidden="true">·</span>
+            <span>Chưa check: {pendingCrawlCount}</span>
+            {precheckProgress && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 text-teal-700 font-medium">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Đang kiểm tra {precheckProgress.current}/{precheckProgress.total} ({precheckProgress.ready} Ready / {precheckProgress.notReady} Not ready)
+                </span>
+              </>
+            )}
             {selectedIds.size > 0 && (
               <>
-                {' · '}
+                <span aria-hidden="true">·</span>
                 <span className="font-medium text-teal-800">Đã chọn {selectedIds.size} site</span>
                 <button
                   type="button"
                   onClick={() => setSelectedIds(new Set())}
-                  className="ml-2 underline text-slate-500 hover:text-slate-800"
+                  className="ml-1 underline text-slate-500 hover:text-slate-800"
                 >
                   Bỏ chọn
                 </button>
               </>
             )}
           </span>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={targetBatchSites.length === 0}
+              onClick={() => {
+                void copyLinesToClipboard(targetBatchSites.map((s) => s.domain)).then((res) => {
+                  if (res.ok) onNotify(`Đã copy ${res.count} domain vào clipboard.`, 'success');
+                  else onNotify('Không thể copy vào clipboard.', 'error');
+                });
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap"
+              title="Copy danh sách domain đã chọn (hoặc toàn bộ đang lọc nếu chưa chọn)"
+            >
+              <Copy className="w-3 h-3" />
+              Copy domain ({targetBatchSites.length})
+            </button>
+          </div>
         </div>
       </div>
 
@@ -717,6 +879,7 @@ export function SitesTab({
                     />
                   </th>
                   <th className="py-3 px-3">Website / M5 Info</th>
+                  <th className="py-3 px-3 min-w-[165px]">Sẵn sàng crawl</th>
                   <th className="py-3 px-3">Trạng thái quét</th>
                   <th className="py-3 px-3 text-right">Banner (Đúng / Sai)</th>
                   <th className="py-3 px-3 text-right">Backlink (Đúng / Sai)</th>
@@ -794,6 +957,37 @@ export function SitesTab({
                         {site.last_error && (
                           <div className="text-[11px] text-red-600 mt-1 max-w-xs leading-snug">
                             {site.last_error}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 align-top">
+                        <select
+                          aria-label={`Sẵn sàng crawl ${site.domain}`}
+                          disabled={!canEdit || updatingCrawlId === site.id}
+                          value={site.crawl_status || 'pending'}
+                          onChange={(e) =>
+                            void handleCrawlStatusChange(site.id, e.target.value as CrawlStatus)
+                          }
+                          className={`text-xs font-medium rounded-md border px-2 py-1 bg-white cursor-pointer focus:outline-none focus:ring-2 focus:ring-teal-600/20 disabled:opacity-60 ${
+                            (site.crawl_status || 'pending') === 'ready'
+                              ? 'text-emerald-700 border-emerald-200 bg-emerald-50/50'
+                              : (site.crawl_status || 'pending') === 'not_ready'
+                                ? 'text-amber-800 border-amber-200 bg-amber-50/50'
+                                : 'text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {Object.entries(CRAWL_STATUS_LABELS).map(([k, label]) => (
+                            <option key={k} value={k}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                        {site.crawl_reason && (
+                          <div
+                            className="text-[11px] text-slate-500 mt-1 max-w-[190px] leading-snug line-clamp-2"
+                            title={site.crawl_reason}
+                          >
+                            {site.crawl_reason}
                           </div>
                         )}
                       </td>

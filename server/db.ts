@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export type SiteStatus = 'pending' | 'ok' | 'blocked' | 'error' | 'inactive';
+export type CrawlStatus = 'pending' | 'ready' | 'not_ready';
 export type ScanMode = 'direct_fetch' | 'url_context' | 'html_paste';
 export type LinkCategory =
   | 'banner'
@@ -235,6 +236,18 @@ if (!siteCols.some((c) => c.name === 'qc_status')) {
 if (!siteCols.some((c) => c.name === 'qc_note')) {
   db.exec("ALTER TABLE sites ADD COLUMN qc_note TEXT NOT NULL DEFAULT ''");
 }
+
+// Safe migration for pre-crawl content readiness fields on sites
+if (!siteCols.some((c) => c.name === 'crawl_status')) {
+  db.exec("ALTER TABLE sites ADD COLUMN crawl_status TEXT NOT NULL DEFAULT 'pending'");
+}
+if (!siteCols.some((c) => c.name === 'crawl_reason')) {
+  db.exec("ALTER TABLE sites ADD COLUMN crawl_reason TEXT NOT NULL DEFAULT ''");
+}
+if (!siteCols.some((c) => c.name === 'crawl_checked_at')) {
+  db.exec('ALTER TABLE sites ADD COLUMN crawl_checked_at TEXT');
+}
+db.exec('CREATE INDEX IF NOT EXISTS idx_sites_crawl_status ON sites(crawl_status)');
 
 // Seed the two example SEO/Pub domains mentioned by the user only when the table is empty
 // (zero fabricated scan results — status starts as 'pending' until the user runs a real scan).

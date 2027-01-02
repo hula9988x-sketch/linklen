@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  Copy,
   ExternalLink,
   Loader2,
   Play,
@@ -17,6 +18,7 @@ import {
   YAxis,
 } from 'recharts';
 import type { ActiveScanJob, AiStrategy, OverviewResponse, SiteRecord } from '../types.ts';
+import { copyLinesToClipboard } from '../utils/clipboard.ts';
 import {
   AI_PROVIDER_LABELS,
   formatRelativeTime,
@@ -37,6 +39,7 @@ interface OverviewTabProps {
   onOpenHtmlScan: () => void;
   onQuickScan: (payload: { url: string; mode?: 'auto' | 'direct_fetch' | 'url_context'; aiStrategy?: AiStrategy }) => Promise<void>;
   onScanSites: (list: SiteRecord[]) => Promise<void>;
+  onNotify?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 export function OverviewTab({
@@ -50,6 +53,7 @@ export function OverviewTab({
   onOpenHtmlScan,
   onQuickScan,
   onScanSites,
+  onNotify,
 }: OverviewTabProps) {
   const [quickUrl, setQuickUrl] = useState('');
   const [pickSearch, setPickSearch] = useState('');
@@ -328,15 +332,34 @@ export function OverviewTab({
 
         {/* Top Target Domains */}
         <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center justify-between gap-2 mb-4">
             <h3 className="text-sm font-semibold text-slate-900">Domain đích phổ biến</h3>
-            <button
-              type="button"
-              onClick={() => onNavigateTab('backlinks')}
-              className="text-xs font-medium text-teal-700 hover:underline whitespace-nowrap shrink-0"
-            >
-              Xem tất cả
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {data?.topTargets && data.topTargets.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void copyLinesToClipboard(data.topTargets.map((t) => t.target_domain)).then(
+                      (res) => {
+                        if (res.ok) onNotify?.(`Đã copy ${res.count} domain đích.`, 'success');
+                        else onNotify?.('Không thể copy vào clipboard.', 'error');
+                      }
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                >
+                  <Copy className="w-3 h-3" />
+                  Copy
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigateTab('backlinks')}
+                className="text-xs font-medium text-teal-700 hover:underline whitespace-nowrap shrink-0"
+              >
+                Xem tất cả
+              </button>
+            </div>
           </div>
 
           {data?.topTargets && data.topTargets.length > 0 ? (
@@ -412,6 +435,20 @@ export function OverviewTab({
                   </option>
                 ))}
               </select>
+              <button
+                type="button"
+                disabled={targetPickSites.length === 0}
+                onClick={() => {
+                  void copyLinesToClipboard(targetPickSites.map((s) => s.domain)).then((res) => {
+                    if (res.ok) onNotify?.(`Đã copy ${res.count} domain vào clipboard.`, 'success');
+                    else onNotify?.('Không thể copy vào clipboard.', 'error');
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-lg whitespace-nowrap shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Copy domain ({targetPickSites.length})
+              </button>
               <button
                 type="button"
                 disabled={isAnyScanRunning || targetPickSites.length === 0}

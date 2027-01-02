@@ -676,6 +676,7 @@ export default function App() {
               onOpenHtmlScan={() => openScanModal('html')}
               onQuickScan={runUrlScan}
               onScanSites={runScanAllSites}
+              onNotify={notify}
             />
           )}
 

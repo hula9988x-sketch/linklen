@@ -1,4 +1,4 @@
-import { assertSafePublicUrl } from './ssrf.ts';
+import { assertSafePublicUrl, formatBrowserNetworkError } from './ssrf.ts';
 
 export type RedirectHopKind = 'start' | 'http' | 'meta' | 'js' | 'final' | 'error';
 
@@ -147,11 +147,7 @@ export async function traceRedirects(
       });
     } catch (err) {
       clearTimeout(timer);
-      const msg = err instanceof Error
-        ? err.message.includes('abort')
-          ? `Hết thời gian chờ (${timeoutMs}ms)`
-          : err.message
-        : String(err);
+      const msg = formatBrowserNetworkError(err, getHostname(normalized));
       lastError = msg;
       hops.push({
         step,

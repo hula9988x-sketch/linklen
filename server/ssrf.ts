@@ -56,6 +56,74 @@ export function isBlockedIp(address: string): boolean {
   return true;
 }
 
+export function formatBrowserNetworkError(err: unknown, hostname?: string): string {
+  const errObj = err as (Error & { code?: string; cause?: { code?: string; message?: string; errno?: number } }) | null;
+  const code = String(errObj?.cause?.code || errObj?.code || '').toUpperCase();
+  const rawMsg = `${errObj?.message || String(err || '')} ${errObj?.cause?.message || ''}`.trim();
+  const hostSuffix = hostname ? `: ${hostname}` : '';
+
+  if (
+    code === 'ENOTFOUND' ||
+    code === 'ENODATA' ||
+    code === 'ESERVFAIL' ||
+    /ENOTFOUND|NXDOMAIN|getaddrinfo/i.test(rawMsg)
+  ) {
+    return `DNS_PROBE_FINISHED_NXDOMAIN (không tồn tại tên miền${hostSuffix})`;
+  }
+  if (code === 'EAI_AGAIN' || /EAI_AGAIN/i.test(rawMsg)) {
+    return `ERR_NAME_NOT_RESOLVED (lỗi phân giải DNS tạm thời${hostSuffix})`;
+  }
+  if (
+    errObj?.name === 'AbortError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    /\babort|timeout|timed out\b/i.test(rawMsg)
+  ) {
+    return `ERR_CONNECTION_TIMED_OUT (hết thời gian chờ kết nối${hostSuffix})`;
+  }
+  if (code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(rawMsg)) {
+    return `ERR_CONNECTION_REFUSED (máy chủ từ chối kết nối${hostSuffix})`;
+  }
+  if (
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    code === 'UND_ERR_SOCKET' ||
+    /ECONNRESET|socket hang up/i.test(rawMsg)
+  ) {
+    return `ERR_CONNECTION_RESET (kết nối bị đóng đột ngột${hostSuffix})`;
+  }
+  if (code === 'CERT_HAS_EXPIRED' || /CERT_HAS_EXPIRED|certificate has expired/i.test(rawMsg)) {
+    return `ERR_CERT_DATE_INVALID (chứng chỉ SSL hết hạn${hostSuffix})`;
+  }
+  if (
+    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code === 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' ||
+    /self[- ]signed|unable to verify/i.test(rawMsg)
+  ) {
+    return `ERR_CERT_AUTHORITY_INVALID (chứng chỉ SSL không hợp lệ${hostSuffix})`;
+  }
+  if (code === 'ERR_TLS_CERT_ALTNAME_INVALID' || /altnames?|hostname\/IP does not match/i.test(rawMsg)) {
+    return `ERR_CERT_COMMON_NAME_INVALID (chứng chỉ SSL không khớp tên miền${hostSuffix})`;
+  }
+  if (code.startsWith('ERR_SSL_') || /\bssl\b|\btls\b/i.test(rawMsg)) {
+    return `ERR_SSL_PROTOCOL_ERROR (lỗi giao thức SSL/TLS${hostSuffix})`;
+  }
+  if (code === 'ENETUNREACH' || code === 'EHOSTUNREACH' || code === 'EADDRNOTAVAIL') {
+    return `ERR_ADDRESS_UNREACHABLE (không thể định tuyến tới máy chủ${hostSuffix})`;
+  }
+  if (/too many redirects|chuyển hướng quá nhiều/i.test(rawMsg)) {
+    return `ERR_TOO_MANY_REDIRECTS (chuyển hướng quá nhiều lần${hostSuffix})`;
+  }
+  if (/empty response|UND_ERR_RESPONSE_STATUS_CODE/i.test(rawMsg)) {
+    return `ERR_EMPTY_RESPONSE (máy chủ không phản hồi dữ liệu${hostSuffix})`;
+  }
+  return `ERR_CONNECTION_FAILED (${rawMsg.slice(0, 140)})`;
+}
+
 export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   let parsed: URL;
   try {
@@ -93,12 +161,12 @@ export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   let records: Array<{ address: string; family: number }>;
   try {
     records = await dns.lookup(hostname, { all: true, verbatim: true });
-  } catch {
-    throw new Error(`Không thể phân giải tên miền: ${hostname}`);
+  } catch (err) {
+    throw new Error(formatBrowserNetworkError(err, hostname));
   }
 
   if (!records || records.length === 0) {
-    throw new Error(`Không tìm thấy địa chỉ IP cho tên miền: ${hostname}`);
+    throw new Error(`DNS_PROBE_FINISHED_NXDOMAIN (không tìm thấy địa chỉ IP: ${hostname})`);
   }
 
   for (const rec of records) {
@@ -182,11 +250,7 @@ export async function fetchPublicText(
       });
     } catch (err) {
       clearTimeout(timer);
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.includes('abort')) {
-        throw new Error(`Hết thời gian chờ kết nối (${timeoutMs}ms)`);
-      }
-      throw new Error(`Không thể kết nối: ${message}`);
+      throw new Error(formatBrowserNetworkError(err, safeUrl.hostname));
     }
 
     if (response.status >= 300 && response.status < 400) {
@@ -233,7 +297,7 @@ export async function fetchPublicText(
     }
   }
 
-  throw new Error('Chuyển hướng quá nhiều lần (vượt quá 5 bước)');
+  throw new Error('ERR_TOO_MANY_REDIRECTS (chuyển hướng quá nhiều lần, vượt quá 5 bước)');
 }
 
 export async function fetchPublicHtml(rawUrl: string): Promise<FetchPageResult> {

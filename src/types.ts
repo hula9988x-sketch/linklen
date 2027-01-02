@@ -1,4 +1,5 @@
 export type SiteStatus = 'pending' | 'ok' | 'blocked' | 'error' | 'inactive';
+export type CrawlStatus = 'pending' | 'ready' | 'not_ready';
 export type ScanMode = 'direct_fetch' | 'url_context' | 'html_paste';
 export type AiProvider = 'gemini' | 'groq' | 'grok';
 export type AiStrategy = 'auto' | 'gemini_first' | 'groq_first' | 'grok_first';
@@ -150,6 +151,9 @@ export interface SiteRecord {
   m5_synced_at?: string | null;
   qc_status?: QcStatus;
   qc_note?: string;
+  crawl_status?: CrawlStatus;
+  crawl_reason?: string;
+  crawl_checked_at?: string | null;
   banner_count?: number;
   banner_ok_count?: number;
   banner_fail_count?: number;
@@ -206,6 +210,15 @@ export interface ExtractedLinkRecord {
   internal_check_status?: M5MatchStatus;
   redirect_checked_at?: string | null;
   m5_checked_at?: string | null;
+}
+
+export interface LinksFilterSummary {
+  total: number;
+  redirectGt2: number;
+  m5Fail: number;
+  changedDomain: number;
+  userCheck: number;
+  m5Pending: number;
 }
 
 export interface ScanRecord {
@@ -405,6 +418,12 @@ export const SITE_STATUS_LABELS: Record<SiteStatus, string> = {
   inactive: 'Inactive (trống)',
   blocked: 'Bị chặn / WAF',
   error: 'Bị lỗi',
+};
+
+export const CRAWL_STATUS_LABELS: Record<CrawlStatus, string> = {
+  pending: 'Chưa kiểm tra',
+  ready: 'Ready to crawl',
+  not_ready: 'Not ready',
 };
 
 export const QC_STATUS_LABELS: Record<QcStatus, string> = {
