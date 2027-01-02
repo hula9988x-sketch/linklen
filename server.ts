@@ -2830,6 +2830,440 @@ app.get('/api/export/csv', (req, res) => {
   }
 });
 
+// 8. Report SEO: aggregate domains with >=2 redirects or M5-check mismatch on banners/backlinks/textlinks/affiliates
+function formatRedirectChainForCsv(rawJson: string | null | undefined): string {
+  if (!rawJson) return '';
+  try {
+    const hops = JSON.parse(rawJson);
+    if (!Array.isArray(hops) || hops.length === 0) return '';
+    return hops
+      .map((h: { step?: number; kind?: string; status?: number | null; url?: string; error?: string }) => {
+        const idx = typeof h.step === 'number' ? h.step + 1 : '';
+        const statusPart = h.status ? ` ${h.status}` : '';
+        const kindLabel =
+          h.kind === 'http'
+            ? `HTTP${statusPart}`
+            : h.kind === 'meta'
+              ? 'META'
+              : h.kind === 'js'
+                ? 'JS'
+                : h.kind === 'final'
+                  ? `FINAL${statusPart}`
+                  : h.kind === 'error'
+                    ? 'ERR'
+                    : 'START';
+        const urlPart = h.url || '';
+        const errPart = h.error ? ` (${h.error})` : '';
+        return `${idx ? `#${idx} ` : ''}[${kindLabel}] ${urlPart}${errPart}`;
+      })
+      .join(' -> ');
+  } catch {
+    return '';
+  }
+}
+
+function formatQcReportLabel(status: string | null | undefined): string {
+  if (status === 'pass') return 'P';
+  if (status === 'fail') return 'F';
+  if (status === 'check') return 'Cần check';
+  return 'Chưa QC';
+}
+
+function parsePositiveIdList(raw: string | undefined): number[] {
+  if (!raw) return [];
+  const ids = raw
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  return Array.from(new Set(ids)).slice(0, 5000);
+}
+
+function querySeoReportData(params: {
+  issue?: string;
+  category?: string;
+  brand?: string;
+  pic?: string;
+  qcStatus?: string;
+  q?: string;
+  siteIds?: number[];
+  linkIds?: number[];
+}) {
+  const issue = params.issue || 'all';
+  const category = params.category || 'all';
+  const brand = (params.brand || '').trim();
+  const pic = (params.pic || '').trim();
+  const qcStatus = (params.qcStatus || 'all').trim();
+  const q = (params.q || '').trim();
+  const siteIds = params.siteIds || [];
+  const linkIds = params.linkIds || [];
+
+  const where: string[] = [
+    'l.is_latest = 1',
+    "l.category IN ('banner', 'iframe_ad', 'backlink', 'textlink', 'affiliate')",
+    "(COALESCE(l.redirect_count, 0) >= 2 OR l.internal_check_status = 'external')",
+    "COALESCE(s.qc_status, 'pending') != 'pass'",
+  ];
+  const args: unknown[] = [];
+
+  if (issue === 'redirect_ge2') {
+    where.push('COALESCE(l.redirect_count, 0) >= 2');
+  } else if (issue === 'm5_fail') {
+    where.push("l.internal_check_status = 'external'");
+  } else if (issue === 'both') {
+    where.push("COALESCE(l.redirect_count, 0) >= 2 AND l.internal_check_status = 'external'");
+  }
+
+  if (category === 'banner') {
+    where.push("l.category IN ('banner', 'iframe_ad')");
+  } else if (category === 'backlink' || category === 'textlink' || category === 'affiliate') {
+    where.push('l.category = ?');
+    args.push(category);
+  }
+
+  if (brand) {
+    where.push("COALESCE(s.m5_brand, '') = ?");
+    args.push(brand);
+  }
+  if (pic) {
+    where.push("COALESCE(s.m5_pic, '') = ?");
+    args.push(pic);
+  }
+  if (qcStatus === 'fail' || qcStatus === 'pending' || qcStatus === 'check') {
+    where.push("COALESCE(s.qc_status, 'pending') = ?");
+    args.push(qcStatus);
+  }
+  if (siteIds.length > 0) {
+    where.push(`s.id IN (${siteIds.map(() => '?').join(',')})`);
+    args.push(...siteIds);
+  }
+  if (linkIds.length > 0) {
+    where.push(`l.id IN (${linkIds.map(() => '?').join(',')})`);
+    args.push(...linkIds);
+  }
+  if (q) {
+    const like = `%${q}%`;
+    where.push(
+      '(s.domain LIKE ? OR s.name LIKE ? OR s.m5_brand LIKE ? OR s.m5_pic LIKE ? OR l.target_url LIKE ? OR l.target_domain LIKE ? OR l.final_domain LIKE ? OR l.brand_name LIKE ? OR l.anchor_text LIKE ? OR COALESCE(l.redirect_chain_json, \'\') LIKE ?)'
+    );
+    args.push(like, like, like, like, like, like, like, like, like, like);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT
+        l.id,
+        l.site_id,
+        s.domain AS site_domain,
+        s.url AS site_url,
+        s.name AS site_name,
+        s.m5_brand,
+        s.m5_pic,
+        s.m5_status,
+        s.group_name,
+        s.qc_status,
+        s.qc_note,
+        s.last_status,
+        s.last_scanned_at,
+        l.category,
+        l.target_url,
+        l.target_domain,
+        l.final_url,
+        l.final_domain,
+        l.redirect_count,
+        l.redirect_chain_json,
+        l.internal_check_status,
+        l.brand_name,
+        l.anchor_text,
+        l.placement,
+        l.link_type,
+        l.image_url,
+        l.user_status,
+        l.created_at
+       FROM extracted_links l
+       JOIN sites s ON s.id = l.site_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY COALESCE(l.redirect_count, 0) DESC, s.domain ASC, l.id DESC`
+    )
+    .all(...args) as Array<Record<string, unknown>>;
+
+  const filterRows = db
+    .prepare(
+      `SELECT DISTINCT s.m5_brand, s.m5_pic
+       FROM extracted_links l
+       JOIN sites s ON s.id = l.site_id
+       WHERE l.is_latest = 1
+         AND l.category IN ('banner', 'iframe_ad', 'backlink', 'textlink', 'affiliate')
+         AND (COALESCE(l.redirect_count, 0) >= 2 OR l.internal_check_status = 'external')
+         AND COALESCE(s.qc_status, 'pending') != 'pass'`
+    )
+    .all() as Array<{ m5_brand: string | null; m5_pic: string | null }>;
+
+  const brands = Array.from(
+    new Set(filterRows.map((r) => (r.m5_brand || '').trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b));
+  const pics = Array.from(
+    new Set(filterRows.map((r) => (r.m5_pic || '').trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b));
+
+  const siteMap = new Map<
+    number,
+    {
+      site_id: number;
+      domain: string;
+      url: string;
+      name: string;
+      m5_brand: string | null;
+      m5_pic: string | null;
+      m5_status: string | null;
+      group_name: string;
+      qc_status: string;
+      qc_note: string;
+      last_status: string;
+      last_scanned_at: string | null;
+      total_issues: number;
+      redirect_ge2_count: number;
+      m5_fail_count: number;
+      both_count: number;
+      max_redirects: number;
+      banner_issues: number;
+      backlink_issues: number;
+      textlink_issues: number;
+      affiliate_issues: number;
+      badDomainSet: Set<string>;
+      links: Array<Record<string, unknown>>;
+    }
+  >();
+
+  const uniqueBadTargets = new Set<string>();
+  let bannerIssues = 0;
+  let backlinkIssues = 0;
+  let textlinkIssues = 0;
+  let affiliateIssues = 0;
+
+  const normalizedLinks: Array<Record<string, unknown>> = [];
+
+  for (const r of rows) {
+    const redirectCount = Number(r.redirect_count ?? 0);
+    const hasRedirectGe2 = redirectCount >= 2;
+    const hasM5Fail = r.internal_check_status === 'external';
+    const cat = String(r.category || '');
+    const badDomain = String(r.final_domain || r.target_domain || '').trim();
+    if (badDomain) uniqueBadTargets.add(badDomain);
+
+    if (cat === 'banner' || cat === 'iframe_ad') bannerIssues++;
+    else if (cat === 'backlink') backlinkIssues++;
+    else if (cat === 'textlink') textlinkIssues++;
+    else if (cat === 'affiliate') affiliateIssues++;
+
+    const linkItem = {
+      id: r.id,
+      site_id: r.site_id,
+      site_domain: r.site_domain,
+      site_url: r.site_url,
+      site_name: r.site_name,
+      m5_brand: r.m5_brand || null,
+      m5_pic: r.m5_pic || null,
+      m5_status: r.m5_status || null,
+      qc_status: r.qc_status || 'pending',
+      qc_note: r.qc_note || '',
+      category: cat,
+      target_url: r.target_url,
+      target_domain: r.target_domain,
+      final_url: r.final_url || null,
+      final_domain: r.final_domain || null,
+      redirect_count: r.redirect_count ?? null,
+      redirect_chain_json: r.redirect_chain_json || null,
+      internal_check_status: r.internal_check_status || 'pending',
+      brand_name: r.brand_name || '',
+      anchor_text: r.anchor_text || '',
+      placement: r.placement || 'unknown',
+      link_type: r.link_type || 'dofollow',
+      image_url: r.image_url || null,
+      user_status: r.user_status || 'active',
+      created_at: r.created_at,
+      has_redirect_ge2: hasRedirectGe2,
+      has_m5_fail: hasM5Fail,
+    };
+    normalizedLinks.push(linkItem);
+
+    const siteId = Number(r.site_id);
+    let entry = siteMap.get(siteId);
+    if (!entry) {
+      entry = {
+        site_id: siteId,
+        domain: String(r.site_domain || ''),
+        url: String(r.site_url || ''),
+        name: String(r.site_name || ''),
+        m5_brand: (r.m5_brand as string) || null,
+        m5_pic: (r.m5_pic as string) || null,
+        m5_status: (r.m5_status as string) || null,
+        group_name: String(r.group_name || ''),
+        qc_status: String(r.qc_status || 'pending'),
+        qc_note: String(r.qc_note || ''),
+        last_status: String(r.last_status || 'pending'),
+        last_scanned_at: (r.last_scanned_at as string) || null,
+        total_issues: 0,
+        redirect_ge2_count: 0,
+        m5_fail_count: 0,
+        both_count: 0,
+        max_redirects: 0,
+        banner_issues: 0,
+        backlink_issues: 0,
+        textlink_issues: 0,
+        affiliate_issues: 0,
+        badDomainSet: new Set<string>(),
+        links: [],
+      };
+      siteMap.set(siteId, entry);
+    }
+
+    entry.total_issues++;
+    if (hasRedirectGe2) entry.redirect_ge2_count++;
+    if (hasM5Fail) entry.m5_fail_count++;
+    if (hasRedirectGe2 && hasM5Fail) entry.both_count++;
+    if (redirectCount > entry.max_redirects) entry.max_redirects = redirectCount;
+    if (cat === 'banner' || cat === 'iframe_ad') entry.banner_issues++;
+    else if (cat === 'backlink') entry.backlink_issues++;
+    else if (cat === 'textlink') entry.textlink_issues++;
+    else if (cat === 'affiliate') entry.affiliate_issues++;
+    if (badDomain) entry.badDomainSet.add(badDomain);
+    entry.links.push(linkItem);
+  }
+
+  const sites = Array.from(siteMap.values())
+    .map(({ badDomainSet, ...rest }) => ({
+      ...rest,
+      bad_target_domains: Array.from(badDomainSet),
+    }))
+    .sort((a, b) => b.total_issues - a.total_issues || b.max_redirects - a.max_redirects || a.domain.localeCompare(b.domain));
+
+  return {
+    summary: {
+      totalSites: sites.length,
+      totalFlaggedLinks: normalizedLinks.length,
+      redirectGe2Sites: sites.filter((s) => s.redirect_ge2_count > 0).length,
+      m5FailSites: sites.filter((s) => s.m5_fail_count > 0).length,
+      bothSites: sites.filter((s) => s.both_count > 0).length,
+      bannerIssues,
+      backlinkIssues,
+      textlinkIssues,
+      affiliateIssues,
+      uniqueBadTargetDomains: uniqueBadTargets.size,
+    },
+    brands,
+    pics,
+    sites,
+    links: normalizedLinks,
+  };
+}
+
+app.get('/api/report/seo', (req, res) => {
+  try {
+    const data = querySeoReportData({
+      issue: typeof req.query.issue === 'string' ? req.query.issue : 'all',
+      category: typeof req.query.category === 'string' ? req.query.category : 'all',
+      brand: typeof req.query.brand === 'string' ? req.query.brand : '',
+      pic: typeof req.query.pic === 'string' ? req.query.pic : '',
+      qcStatus: typeof req.query.qc_status === 'string' ? req.query.qc_status : 'all',
+      q: typeof req.query.q === 'string' ? req.query.q : '',
+    });
+    res.json(data);
+  } catch (err) {
+    console.error('Report SEO query error:', err);
+    res.status(500).json({ error: 'Không thể tổng hợp báo cáo SEO' });
+  }
+});
+
+app.get('/api/export/report-seo-csv', (req, res) => {
+  try {
+    const siteIds = parsePositiveIdList(
+      typeof req.query.site_ids === 'string' ? req.query.site_ids : undefined
+    );
+    const linkIds = parsePositiveIdList(
+      typeof req.query.link_ids === 'string' ? req.query.link_ids : undefined
+    );
+    const data = querySeoReportData({
+      issue: typeof req.query.issue === 'string' ? req.query.issue : 'all',
+      category: typeof req.query.category === 'string' ? req.query.category : 'all',
+      brand: typeof req.query.brand === 'string' ? req.query.brand : '',
+      pic: typeof req.query.pic === 'string' ? req.query.pic : '',
+      qcStatus: typeof req.query.qc_status === 'string' ? req.query.qc_status : 'all',
+      q: typeof req.query.q === 'string' ? req.query.q : '',
+      siteIds,
+      linkIds,
+    });
+
+    const headers = [
+      'Site nguồn',
+      'Brand (M5)',
+      'PIC',
+      'Status M5',
+      'QC Status (F/P)',
+      'QC Note',
+      'Loại liên kết',
+      'Brand QC',
+      'Anchor text',
+      'Link đích',
+      'Domain đích',
+      'Số lần redirect',
+      'Chi tiết chuỗi redirect',
+      'Link cuối cùng',
+      'Domain cuối',
+      'Kết quả M5-check',
+      'Lý do cảnh báo',
+      'Vị trí',
+      'Thuộc tính SEO',
+      'Ngày quét',
+    ];
+
+    const lines = [headers.map(formatCsvCell).join(',')];
+    for (const r of data.links) {
+      const reasons: string[] = [];
+      if (r.has_redirect_ge2) reasons.push(`Redirect >= 2 (${r.redirect_count ?? 0})`);
+      if (r.has_m5_fail) reasons.push('Sai M5-check');
+      lines.push(
+        [
+          r.site_domain,
+          r.m5_brand || '',
+          r.m5_pic || '',
+          r.m5_status || '',
+          formatQcReportLabel(String(r.qc_status || 'pending')),
+          r.qc_note,
+          r.category,
+          r.brand_name,
+          r.anchor_text,
+          r.target_url,
+          r.target_domain,
+          r.redirect_count ?? '',
+          formatRedirectChainForCsv(
+            typeof r.redirect_chain_json === 'string' ? r.redirect_chain_json : null
+          ),
+          r.final_url || '',
+          r.final_domain || '',
+          r.internal_check_status === 'external'
+            ? 'Sai'
+            : r.internal_check_status === 'internal'
+              ? 'Đúng'
+              : 'Chưa check',
+          reasons.join(' + '),
+          r.placement,
+          r.link_type,
+          r.created_at,
+        ]
+          .map(formatCsvCell)
+          .join(',')
+      );
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="linklens-report-seo.csv"');
+    res.send(`\uFEFF${lines.join('\r\n')}`);
+  } catch (err) {
+    console.error('Report SEO CSV error:', err);
+    res.status(500).json({ error: 'Không thể xuất file CSV Report SEO' });
+  }
+});
+
 // Unknown API routes return clean JSON 404
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint không tồn tại' });

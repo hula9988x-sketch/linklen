@@ -1,7 +1,9 @@
 import { AlertCircle, Loader2, Lock, ScanSearch, ShieldCheck, User } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api.ts';
+import aceLoginBanner from '../assets/images/ace_login_banner_cool_1798876263763.jpg';
 import type { AuthStatusResponse, AuthUser } from '../types.ts';
+import { ForbiddenView } from './ForbiddenView.tsx';
 
 interface LoginViewProps {
   authStatus: AuthStatusResponse;
@@ -17,6 +19,7 @@ export function LoginView({ authStatus, onAuthenticated }: LoginViewProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isIpError, setIsIpError] = useState(false);
+  const [blockedIp, setBlockedIp] = useState<string | undefined>(undefined);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,29 +45,61 @@ export function LoginView({ authStatus, onAuthenticated }: LoginViewProps) {
           });
       onAuthenticated(res.token, res.user, res.clientIp);
     } catch (err) {
-      const eObj = err as Error & { code?: string };
-      setError(eObj.message || (isSetup ? 'Thiết lập thất bại' : 'Đăng nhập thất bại'));
-      setIsIpError(eObj.code === 'IP_NOT_APPROVED');
+      const eObj = err as Error & { code?: string; status?: number; clientIp?: string };
+      const msg = eObj.message || (isSetup ? 'Thiết lập thất bại' : 'Đăng nhập thất bại');
+      setError(msg);
+      if (eObj.code === 'IP_NOT_APPROVED' || eObj.status === 403) {
+        setIsIpError(true);
+        setBlockedIp(eObj.clientIp || authStatus.clientIp || undefined);
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
+  if (isIpError) {
+    return (
+      <ForbiddenView
+        fullScreen
+        title="Truy cập bị từ chối (403)"
+        message={
+          error ||
+          'Địa chỉ IP hiện tại chưa được quản trị viên duyệt để đăng nhập hệ thống LinkLens.'
+        }
+        clientIp={blockedIp}
+        actionLabel="Quay lại đăng nhập"
+        onAction={() => {
+          setIsIpError(false);
+          setError(null);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
-        <div className="px-6 py-6 border-b border-slate-100 bg-slate-50/50 space-y-2">
-          <div className="flex items-center gap-2.5">
-            <span className="w-8 h-8 rounded-lg bg-teal-700 text-white flex items-center justify-center shrink-0">
-              <ScanSearch className="w-4.5 h-4.5" />
-            </span>
-            <div>
-              <h1 className="font-display text-lg font-bold tracking-tight text-slate-900">
-                LinkLens
-              </h1>
-              <p className="text-xs text-slate-500">
-                {isSetup ? 'Thiết lập tài khoản Admin lần đầu' : 'Đăng nhập hệ thống SEO & QC'}
-              </p>
+      <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+        <div className="relative aspect-[16/9] w-full bg-teal-900 overflow-hidden">
+          <img
+            src={aceLoginBanner}
+            alt="Ace chào đón tại trang đăng nhập LinkLens"
+            referrerPolicy="no-referrer"
+            className="w-full h-full object-cover object-top"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-slate-950/75 via-slate-900/25 to-transparent" />
+          <div className="absolute inset-0 p-6 flex flex-col justify-end">
+            <div className="flex items-center gap-2.5">
+              <span className="w-9 h-9 rounded-lg bg-teal-700/95 text-white flex items-center justify-center shrink-0 shadow-sm">
+                <ScanSearch className="w-5 h-5" />
+              </span>
+              <div>
+                <h1 className="font-display text-xl font-bold tracking-tight text-white drop-shadow-sm">
+                  LinkLens
+                </h1>
+                <p className="text-xs text-slate-100/95 drop-shadow-sm">
+                  {isSetup ? 'Thiết lập tài khoản Admin lần đầu' : 'Đăng nhập hệ thống SEO & QC'}
+                </p>
+              </div>
             </div>
           </div>
         </div>

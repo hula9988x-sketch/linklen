@@ -6,8 +6,10 @@ import {
   Play,
   RefreshCw,
   Search,
+  Sparkles,
+  Square,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -19,8 +21,10 @@ import {
 } from 'recharts';
 import type { ActiveScanJob, AiStrategy, OverviewResponse, SiteRecord } from '../types.ts';
 import { copyLinesToClipboard } from '../utils/clipboard.ts';
+import { type PrecheckProgress, runPrecheckInChunks } from '../utils/precheck.ts';
 import {
   AI_PROVIDER_LABELS,
+  CRAWL_STATUS_LABELS,
   formatRelativeTime,
   QC_STATUS_LABELS,
   SCAN_MODE_LABELS,
@@ -60,6 +64,9 @@ export function OverviewTab({
   const [pickBrand, setPickBrand] = useState('all');
   const [pickStatus, setPickStatus] = useState('all');
   const [selectedSiteIds, setSelectedSiteIds] = useState<Set<number>>(new Set());
+  const [prechecking, setPrechecking] = useState(false);
+  const [precheckProgress, setPrecheckProgress] = useState<PrecheckProgress | null>(null);
+  const precheckStopRef = useRef(false);
 
   const brandOptions = useMemo(
     () =>
@@ -108,6 +115,32 @@ export function OverviewTab({
       else next.add(id);
       return next;
     });
+  };
+
+  const handlePrecheckPickSites = async () => {
+    if (prechecking || targetPickSites.length === 0) return;
+    precheckStopRef.current = false;
+    setPrechecking(true);
+    try {
+      const res = await runPrecheckInChunks({
+        siteIds: targetPickSites.map((s) => s.id),
+        mode: 'auto',
+        shouldStop: () => precheckStopRef.current,
+        onProgress: setPrecheckProgress,
+        onChunkRefresh: onRefresh,
+      });
+      onNotify?.(
+        `${res.stopped ? 'Đã dừng kiểm tra' : 'Hoàn tất check sẵn sàng crawl'} (${res.checked}/${res.total} site): ${res.ready} Ready, ${res.notReady} Not ready.`,
+        'success'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : 'Kiểm tra sẵn sàng crawl thất bại', 'error');
+    } finally {
+      setPrechecking(false);
+      setPrecheckProgress(null);
+      precheckStopRef.current = false;
+    }
   };
 
   const handleQuickScan = async (e: React.FormEvent) => {
@@ -449,9 +482,32 @@ export function OverviewTab({
                 <Copy className="w-3.5 h-3.5" />
                 Copy domain ({targetPickSites.length})
               </button>
+              {prechecking ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    precheckStopRef.current = true;
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  Dừng ({precheckProgress?.current ?? 0}/{precheckProgress?.total ?? 0})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isAnyScanRunning || targetPickSites.length === 0}
+                  onClick={() => void handlePrecheckPickSites()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 disabled:opacity-40 rounded-lg whitespace-nowrap shrink-0"
+                  title="Kiểm tra miễn phí xem các domain đã chọn/đang lọc có sẵn sàng crawl hay không trước khi quét"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Check sẵn sàng crawl ({targetPickSites.length})
+                </button>
+              )}
               <button
                 type="button"
-                disabled={isAnyScanRunning || targetPickSites.length === 0}
+                disabled={isAnyScanRunning || prechecking || targetPickSites.length === 0}
                 onClick={() => void onScanSites(targetPickSites)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
               >
@@ -479,6 +535,7 @@ export function OverviewTab({
                     />
                   </th>
                   <th className="py-2 px-3">Domain</th>
+                  <th className="py-2 px-3">Sẵn sàng crawl</th>
                   <th className="py-2 px-3">Trạng thái</th>
                   <th className="py-2 px-3 text-right">Banner (Đ/S)</th>
                   <th className="py-2 px-3 text-right">Backlink (Đ/S)</th>
@@ -500,6 +557,20 @@ export function OverviewTab({
                       />
                     </td>
                     <td className="py-2 px-3 font-mono text-slate-800">{s.domain}</td>
+                    <td className="py-2 px-3 whitespace-nowrap">
+                      <span
+                        className={`text-[11px] font-medium ${
+                          (s.crawl_status || 'pending') === 'ready'
+                            ? 'text-emerald-700'
+                            : (s.crawl_status || 'pending') === 'not_ready'
+                              ? 'text-amber-700'
+                              : 'text-slate-500'
+                        }`}
+                        title={s.crawl_reason || undefined}
+                      >
+                        {CRAWL_STATUS_LABELS[s.crawl_status || 'pending']}
+                      </span>
+                    </td>
                     <td className="py-2 px-3 text-slate-600">{SITE_STATUS_LABELS[s.last_status]}</td>
                     <td className="py-2 px-3 text-right font-mono tabular-nums">
                       <span className="text-emerald-700">{s.banner_ok_count ?? 0}</span>/

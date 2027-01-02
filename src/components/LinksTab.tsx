@@ -804,7 +804,7 @@ export function LinksTab({
                   <th className="py-2.5 px-3">Brand / Anchor</th>
                   <th className="py-2.5 px-3">Link đích</th>
                   <th className="py-2.5 px-3">Redirect (Tự động)</th>
-                  <th className="py-2.5 px-3">Kết quả M5</th>
+                  <th className="py-2.5 px-3">{mode === 'backlinks' ? 'QC status' : 'Kết quả M5'}</th>
                   <th className="py-2.5 px-3">Loại · Vị trí</th>
                   <th className="py-2.5 px-3">SEO</th>
                   <th className="py-2.5 px-4 text-right">Thao tác</th>

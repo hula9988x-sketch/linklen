@@ -444,6 +444,28 @@ export const api = {
     }>(`/api/links?${qs.toString()}`);
   },
 
+  getSeoReport: (params?: {
+    issue?: 'all' | 'redirect_ge2' | 'm5_fail' | 'both';
+    category?: 'all' | 'banner' | 'backlink' | 'textlink' | 'affiliate';
+    brand?: string;
+    pic?: string;
+    qc_status?: string;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== '' && v !== 'all') {
+          qs.set(k, String(v));
+        }
+      }
+    }
+    const query = qs.toString();
+    return requestJson<import('./types.ts').SeoReportResponse>(
+      `/api/report/seo${query ? `?${query}` : ''}`
+    );
+  },
+
   updateLink: (
     id: number,
     payload: {

@@ -221,6 +221,81 @@ export interface LinksFilterSummary {
   m5Pending: number;
 }
 
+export interface SeoReportLinkItem {
+  id: number;
+  site_id: number;
+  site_domain: string;
+  site_url: string;
+  site_name: string;
+  m5_brand: string | null;
+  m5_pic: string | null;
+  m5_status: string | null;
+  qc_status: QcStatus;
+  qc_note: string;
+  category: LinkCategory;
+  target_url: string;
+  target_domain: string;
+  final_url: string | null;
+  final_domain: string | null;
+  redirect_count: number | null;
+  redirect_chain_json: string | null;
+  internal_check_status: M5MatchStatus;
+  brand_name: string;
+  anchor_text: string;
+  placement: PlacementType;
+  link_type: LinkType;
+  image_url: string | null;
+  user_status: UserLinkStatus;
+  created_at: string;
+  has_redirect_ge2: boolean;
+  has_m5_fail: boolean;
+}
+
+export interface SeoReportSiteItem {
+  site_id: number;
+  domain: string;
+  url: string;
+  name: string;
+  m5_brand: string | null;
+  m5_pic: string | null;
+  m5_status: string | null;
+  group_name: string;
+  qc_status: QcStatus;
+  qc_note: string;
+  last_status: SiteStatus;
+  last_scanned_at: string | null;
+  total_issues: number;
+  redirect_ge2_count: number;
+  m5_fail_count: number;
+  both_count: number;
+  max_redirects: number;
+  banner_issues: number;
+  backlink_issues: number;
+  textlink_issues: number;
+  affiliate_issues: number;
+  bad_target_domains: string[];
+  links: SeoReportLinkItem[];
+}
+
+export interface SeoReportResponse {
+  summary: {
+    totalSites: number;
+    totalFlaggedLinks: number;
+    redirectGe2Sites: number;
+    m5FailSites: number;
+    bothSites: number;
+    bannerIssues: number;
+    backlinkIssues: number;
+    textlinkIssues: number;
+    affiliateIssues: number;
+    uniqueBadTargetDomains: number;
+  };
+  brands: string[];
+  pics: string[];
+  sites: SeoReportSiteItem[];
+  links: SeoReportLinkItem[];
+}
+
 export interface ScanRecord {
   id: number;
   site_id: number;
@@ -428,8 +503,8 @@ export const CRAWL_STATUS_LABELS: Record<CrawlStatus, string> = {
 
 export const QC_STATUS_LABELS: Record<QcStatus, string> = {
   pending: 'Chưa QC',
-  pass: 'Đạt',
-  fail: 'Lỗi QC',
+  pass: 'P (Đạt)',
+  fail: 'F (Lỗi QC)',
   check: 'Cần kiểm tra',
 };
 

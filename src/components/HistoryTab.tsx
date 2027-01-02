@@ -1,7 +1,8 @@
-import { ArrowRightLeft, Copy, ExternalLink, Loader2, Play, Search } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { ArrowRightLeft, Copy, ExternalLink, Loader2, Play, Search, Sparkles, Square } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api.ts';
 import { copyLinesToClipboard } from '../utils/clipboard.ts';
+import { type PrecheckProgress, runPrecheckInChunks } from '../utils/precheck.ts';
 import {
   AI_PROVIDER_LABELS,
   CATEGORY_LABELS,
@@ -39,6 +40,9 @@ export function HistoryTab({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'ok' | 'blocked' | 'error'>('all');
   const [selectedSiteIds, setSelectedSiteIds] = useState<Set<number>>(new Set());
+  const [prechecking, setPrechecking] = useState(false);
+  const [precheckProgress, setPrecheckProgress] = useState<PrecheckProgress | null>(null);
+  const precheckStopRef = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -110,6 +114,30 @@ export function HistoryTab({
     });
   };
 
+  const handlePrecheckSelected = async () => {
+    if (prechecking || targetSites.length === 0) return;
+    precheckStopRef.current = false;
+    setPrechecking(true);
+    try {
+      const res = await runPrecheckInChunks({
+        siteIds: targetSites.map((s) => s.id),
+        mode: 'auto',
+        shouldStop: () => precheckStopRef.current,
+        onProgress: setPrecheckProgress,
+      });
+      onNotify(
+        `${res.stopped ? 'Đã dừng kiểm tra' : 'Hoàn tất check sẵn sàng crawl'} (${res.checked}/${res.total} site): ${res.ready} Ready, ${res.notReady} Not ready.`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Kiểm tra sẵn sàng crawl thất bại', 'error');
+    } finally {
+      setPrechecking(false);
+      setPrecheckProgress(null);
+      precheckStopRef.current = false;
+    }
+  };
+
   const handleSelectScan = async (scan: ScanRecord) => {
     setSelectedScan(scan);
     if (scan.status !== 'ok') {
@@ -153,9 +181,32 @@ export function HistoryTab({
                 <Copy className="w-3.5 h-3.5" />
                 Copy domain ({targetSites.length})
               </button>
+              {prechecking ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    precheckStopRef.current = true;
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  Dừng ({precheckProgress?.current ?? 0}/{precheckProgress?.total ?? 0})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isAnyScanRunning || targetSites.length === 0}
+                  onClick={() => void handlePrecheckSelected()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 disabled:opacity-40 rounded-lg whitespace-nowrap shrink-0"
+                  title="Kiểm tra miễn phí xem các domain đã chọn/đang lọc có sẵn sàng crawl hay không trước khi quét lại"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Check sẵn sàng crawl ({targetSites.length})
+                </button>
+              )}
               <button
                 type="button"
-                disabled={isAnyScanRunning || targetSites.length === 0}
+                disabled={isAnyScanRunning || prechecking || targetSites.length === 0}
                 onClick={() => void onScanSites(targetSites)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
               >

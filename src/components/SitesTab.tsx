@@ -23,6 +23,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api.ts';
 import { copyLinesToClipboard } from '../utils/clipboard.ts';
+import { type PrecheckProgress, runPrecheckInChunks } from '../utils/precheck.ts';
 import type {
   ActiveScanJob,
   CrawlStatus,
@@ -91,12 +92,7 @@ export function SitesTab({
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [checkingM5, setCheckingM5] = useState(false);
   const [prechecking, setPrechecking] = useState(false);
-  const [precheckProgress, setPrecheckProgress] = useState<{
-    current: number;
-    total: number;
-    ready: number;
-    notReady: number;
-  } | null>(null);
+  const [precheckProgress, setPrecheckProgress] = useState<PrecheckProgress | null>(null);
   const precheckStopRef = useRef(false);
 
   const [addOpen, setAddOpen] = useState(false);
@@ -277,34 +273,21 @@ export function SitesTab({
     if (prechecking || precheckTargetSites.length === 0) return;
     precheckStopRef.current = false;
     setPrechecking(true);
-    const total = precheckTargetSites.length;
-    const CHUNK = 20;
-    let checked = 0;
-    let ready = 0;
-    let notReady = 0;
-    let aiCount = 0;
-    setPrecheckProgress({ current: 0, total, ready: 0, notReady: 0 });
     try {
-      for (let i = 0; i < total; i += CHUNK) {
-        if (precheckStopRef.current) break;
-        const batchIds = precheckTargetSites.slice(i, i + CHUNK).map((s) => s.id);
-        const res = await api.precheckSites({ siteIds: batchIds, mode: 'auto' });
-        checked += res.checkedCount;
-        ready += res.readyCount;
-        notReady += res.notReadyCount;
-        aiCount += res.aiCount;
-        setPrecheckProgress({ current: checked, total, ready, notReady });
-        if ((i / CHUNK) % 2 === 1 || i + CHUNK >= total) {
-          await onRefresh();
-        }
-      }
+      const res = await runPrecheckInChunks({
+        siteIds: precheckTargetSites.map((s) => s.id),
+        mode: 'auto',
+        shouldStop: () => precheckStopRef.current,
+        onProgress: setPrecheckProgress,
+        onChunkRefresh: onRefresh,
+      });
       onNotify(
-        `${precheckStopRef.current ? 'Đã dừng kiểm tra' : 'Hoàn tất kiểm tra nội dung'} (${checked}/${total} site): ${ready} Ready to crawl, ${notReady} Not ready${aiCount ? ` (${aiCount} dùng AI miễn phí)` : ' (phân tích 0đ cục bộ)'}.`,
+        `${res.stopped ? 'Đã dừng kiểm tra' : 'Hoàn tất kiểm tra sẵn sàng crawl'} (${res.checked}/${res.total} site): ${res.ready} Ready to crawl, ${res.notReady} Not ready${res.aiCount ? ` (${res.aiCount} dùng AI miễn phí)` : ' (phân tích 0đ cục bộ)'}.`,
         'success'
       );
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Kiểm tra nội dung thất bại', 'error');
+      onNotify(err instanceof Error ? err.message : 'Kiểm tra sẵn sàng crawl thất bại', 'error');
     } finally {
       setPrechecking(false);
       setPrecheckProgress(null);
@@ -768,12 +751,10 @@ export function SitesTab({
                   onClick={() => void handlePrecheckTarget()}
                   disabled={isAnyScanRunning || replacingM5 || precheckTargetSites.length === 0}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-800 bg-white border border-teal-200 hover:bg-teal-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                  title="Phân tích miễn phí (cục bộ + AI free nếu mơ hồ) để đánh dấu Ready to crawl / Not ready"
+                  title="Phân tích miễn phí (cục bộ + AI free nếu mơ hồ) để đánh dấu Ready to crawl / Not ready trước khi quét"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  {selectedIds.size > 0
-                    ? `Check nội dung (${precheckTargetSites.length})`
-                    : `Check nội dung (${precheckTargetSites.length})`}
+                  Check sẵn sàng crawl ({precheckTargetSites.length})
                 </button>
               )}
 
@@ -834,6 +815,18 @@ export function SitesTab({
             )}
           </span>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canEdit && selectedIds.size > 0 && !prechecking && (
+              <button
+                type="button"
+                disabled={isAnyScanRunning || replacingM5}
+                onClick={() => void handlePrecheckTarget()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap"
+                title="Quét kiểm tra các domain đã chọn xem có sẵn sàng crawl hay không"
+              >
+                <Sparkles className="w-3 h-3" />
+                Check sẵn sàng crawl ({selectedIds.size})
+              </button>
+            )}
             <button
               type="button"
               disabled={targetBatchSites.length === 0}

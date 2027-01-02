@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Code2,
   Database,
+  FileBarChart2,
   Globe,
   History,
   Image as ImageIcon,
@@ -18,10 +19,12 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, setAuthToken, setOnUnauthorized } from './api.ts';
+import { ForbiddenView } from './components/ForbiddenView.tsx';
 import { HistoryTab } from './components/HistoryTab.tsx';
 import { LinksTab } from './components/LinksTab.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { OverviewTab } from './components/OverviewTab.tsx';
+import { ReportSeoTab } from './components/ReportSeoTab.tsx';
 import { ScanModal } from './components/ScanModal.tsx';
 import { SettingsTab } from './components/SettingsTab.tsx';
 import { SitesTab } from './components/SitesTab.tsx';
@@ -36,7 +39,15 @@ import {
   type SiteRecord,
 } from './types.ts';
 
-type ActiveTab = 'overview' | 'sites' | 'banners' | 'backlinks' | 'history' | 'users' | 'settings';
+type ActiveTab =
+  | 'overview'
+  | 'sites'
+  | 'banners'
+  | 'backlinks'
+  | 'report'
+  | 'history'
+  | 'users'
+  | 'settings';
 
 const NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -48,6 +59,7 @@ const NAV_ITEMS: Array<{
   { id: 'sites', label: 'Danh Sách SEO M5', title: 'Danh Sách SEO M5', icon: Globe },
   { id: 'banners', label: 'Banner & QC', title: 'Link Banner & Quảng cáo', icon: ImageIcon },
   { id: 'backlinks', label: 'Backlink & Textlink', title: 'Backlink, Textlink & Affiliate', icon: Link2 },
+  { id: 'report', label: 'Report SEO', title: 'Báo cáo SEO (Redirect ≥2 & M5-check)', icon: FileBarChart2 },
   { id: 'history', label: 'Lịch sử quét', title: 'Lịch sử quét & Biến động', icon: History },
   { id: 'users', label: 'User & Duyệt IP', title: 'Quản trị User, Phân quyền & Duyệt IP', icon: Users },
   { id: 'settings', label: 'Cài đặt', title: 'Cài đặt & Biến môi trường', icon: Settings },
@@ -711,6 +723,16 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'report' && (
+            <ReportSeoTab
+              refreshSignal={refreshSignal}
+              userRole={currentUser.role}
+              onSiteQcUpdated={() => void loadData()}
+              onViewLinksForSite={(siteId, mode) => handleNavigate(mode, siteId)}
+              onNotify={notify}
+            />
+          )}
+
           {activeTab === 'history' && (
             <HistoryTab
               sites={sites}
@@ -721,15 +743,35 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'users' && isAdmin && (
-            <UsersTab
-              currentUserId={currentUser.id}
-              onOpenSettings={() => handleNavigate('settings')}
-              onNotify={notify}
-            />
-          )}
+          {activeTab === 'users' &&
+            (isAdmin ? (
+              <UsersTab
+                currentUserId={currentUser.id}
+                onOpenSettings={() => handleNavigate('settings')}
+                onNotify={notify}
+              />
+            ) : (
+              <ForbiddenView
+                title="Chỉ dành cho Quản trị viên"
+                message="Tài khoản hiện tại không có quyền truy cập trang Quản lý User & Duyệt IP."
+                clientIp={currentIp || undefined}
+                actionLabel="Về trang Tổng quan"
+                onAction={() => handleNavigate('overview')}
+              />
+            ))}
 
-          {activeTab === 'settings' && isAdmin && <SettingsTab onNotify={notify} />}
+          {activeTab === 'settings' &&
+            (isAdmin ? (
+              <SettingsTab onNotify={notify} />
+            ) : (
+              <ForbiddenView
+                title="Chỉ dành cho Quản trị viên"
+                message="Tài khoản hiện tại không có quyền truy cập trang Cài đặt hệ thống."
+                clientIp={currentIp || undefined}
+                actionLabel="Về trang Tổng quan"
+                onAction={() => handleNavigate('overview')}
+              />
+            ))}
         </main>
       </div>
 
